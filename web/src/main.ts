@@ -331,7 +331,11 @@ function moveView(deltaMs: number): void {
   if (!sensor) return;
   const now = hubNow();
   const end = Math.max(earliestEnd(sensor), (state.viewEnd ?? now) + deltaMs);
-  const next = end >= now - 1000 ? null : end;
+  // Moving later and landing close to the present means "back to live": a
+  // step back and a step forward would otherwise stop a few seconds short of
+  // it, because time went on in between. Close is a twentieth of the chart.
+  const margin = deltaMs > 0 ? RANGE_MS[state.range]! / 20 : 1000;
+  const next = end >= now - margin ? null : end;
   if (next === state.viewEnd && deltaMs !== 0) return;
   state.viewEnd = next;
   render();
