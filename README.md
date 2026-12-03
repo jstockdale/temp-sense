@@ -322,9 +322,11 @@ The chart covers the last 1, 3, 6, 12 or 24 hours, or 3, 7 or 30 days.
   always show the present.
 - **Zooming the temperature axis.** The axis fits everything in view by
   itself. To look closely at a small change with a tall event in the same
-  chart, pinch the chart with two fingers, hold Ctrl and scroll, or use the
-  "−" and "+" buttons in the chart's corner; "Fit", or a double-click on the
-  chart, puts it back.
+  chart, use "+" in the chart's top right corner: the lowest reading stays
+  near the bottom and the top of the axis comes down towards it, so the tall
+  event runs off the top and the small one fills the chart. "−" steps back
+  out, and "Fit", or a double-click on the chart, shows everything again. The
+  level chosen is kept when the range or the stretch of time changes.
 
 To try the page without a sensor:
 

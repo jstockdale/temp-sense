@@ -99,15 +99,17 @@
               <h2 id="chart-title">Temperature</h2>
               <p class="card-sub" id="chart-sub">&nbsp;</p>
             </div>
-            <div class="segmented yzoom" id="yzoom" role="group" aria-label="Zoom the temperature axis" title="Pinch the chart, or hold Ctrl and scroll, to zoom the temperature axis. Double-click the chart to fit everything.">
-              <button type="button" id="y-out" aria-label="Zoom the temperature axis out">−</button>
-              <button type="button" id="y-in" aria-label="Zoom the temperature axis in">+</button>
-              <button type="button" id="y-fit" disabled>Fit</button>
+            <div class="card-tools">
+              <ul class="legend" aria-label="Series">
+                <li><span class="key key-object" aria-hidden="true"></span>Object</li>
+                <li><span class="key key-ambient" aria-hidden="true"></span>Ambient</li>
+              </ul>
+              <div class="segmented yzoom" id="yzoom" data-zoomed="false" role="group" aria-label="Zoom the temperature axis" title="Zoom the temperature axis in to see small changes: the lowest reading stays near the bottom and the top comes down. Fit, or a double-click on the chart, shows everything again.">
+                <button type="button" id="y-out" aria-label="Zoom the temperature axis out" disabled>−</button>
+                <button type="button" id="y-in" aria-label="Zoom the temperature axis in">+</button>
+                <button type="button" id="y-fit" disabled>Fit</button>
+              </div>
             </div>
-            <ul class="legend" aria-label="Series">
-              <li><span class="key key-object" aria-hidden="true"></span>Object</li>
-              <li><span class="key key-ambient" aria-hidden="true"></span>Ambient</li>
-            </ul>
           </div>
           <div class="chart-wrap">
             <div id="chart" class="chart" role="img" aria-label="Line chart of object and ambient temperature over the selected time range. The same numbers are in the data table below."></div>

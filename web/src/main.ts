@@ -634,15 +634,17 @@ $('ranges').addEventListener('click', (event) => {
 });
 
 // Moving through time: the two buttons step half a chart; dragging the chart
-// sideways, or a sideways scroll on a trackpad, moves it by as much as it was
-// pushed; the chip goes back to the present.
+// sideways with one finger or the mouse, or a sideways scroll on a trackpad,
+// moves it by as much as it was pushed; the chip goes back to the present.
 // The temperature axis: fits everything by itself until someone zooms it.
-chart.onZoomChange = (zoomed) => {
+chart.onZoomChange = ({ zoomed, canZoomIn }) => {
+  $<HTMLButtonElement>('y-in').disabled = !canZoomIn;
+  $<HTMLButtonElement>('y-out').disabled = !zoomed;
   $<HTMLButtonElement>('y-fit').disabled = !zoomed;
   $('yzoom').dataset.zoomed = String(zoomed);
 };
-$('y-in').addEventListener('click', () => chart.zoomY(1.6));
-$('y-out').addEventListener('click', () => chart.zoomY(1 / 1.6));
+$('y-in').addEventListener('click', () => chart.zoomIn());
+$('y-out').addEventListener('click', () => chart.zoomOut());
 $('y-fit').addEventListener('click', () => chart.resetY());
 $('chart').addEventListener('dblclick', () => chart.resetY());
 
@@ -651,46 +653,17 @@ $('later').addEventListener('click', () => moveView(RANGE_MS[state.range]! / 2))
 $('live').addEventListener('click', () => moveView(Infinity));
 {
   const host = $('chart');
-  // One finger (or the mouse) dragged sideways moves through time. Two
-  // fingers zoom the temperature axis as they spread or close, and slide it
-  // as they move up or down together.
-  const touching = new Map<number, { x: number; y: number }>();
-  let drag: { x: number; pointer: number; moved: boolean } | null = null;
-  let pinch: { gap: number; middle: number } | null = null;
-  const pinchNow = (): { gap: number; middle: number } => {
-    const [a, b] = [...touching.values()] as [{ x: number; y: number }, { x: number; y: number }];
-    return { gap: Math.max(12, Math.hypot(a.x - b.x, a.y - b.y)), middle: (a.y + b.y) / 2 };
-  };
   // While dragged, the plot slides inside its frame; the frame, and the
   // read-out and dots that sit beside the plot, stay where they are.
   const slide = (px: number | null): void => {
     const plot = host.querySelector<HTMLElement>('.uplot');
     if (plot) plot.style.transform = px === null ? '' : `translateX(${px}px)`;
   };
-  const dropDrag = (): void => {
-    drag = null;
-    slide(null);
-    delete host.dataset.dragging;
-  };
+  let drag: { x: number; pointer: number; moved: boolean } | null = null;
   host.addEventListener('pointerdown', (event) => {
-    touching.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    if (touching.size === 2) {
-      dropDrag();
-      pinch = pinchNow();
-      for (const id of touching.keys()) host.setPointerCapture(id);
-    } else if (touching.size === 1 && event.button === 0) {
-      drag = { x: event.clientX, pointer: event.pointerId, moved: false };
-    }
+    if (event.button === 0 && event.isPrimary) drag = { x: event.clientX, pointer: event.pointerId, moved: false };
   });
   host.addEventListener('pointermove', (event) => {
-    if (touching.has(event.pointerId)) touching.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    if (pinch && touching.size === 2) {
-      const now = pinchNow();
-      chart.zoomY(now.gap / pinch.gap, now.middle);
-      chart.panY(now.middle - pinch.middle);
-      pinch = now;
-      return;
-    }
     if (!drag || event.pointerId !== drag.pointer) return;
     const dx = event.clientX - drag.x;
     if (!drag.moved && Math.abs(dx) < 8) return;
@@ -702,16 +675,12 @@ $('live').addEventListener('click', () => moveView(Infinity));
     slide(dx);
   });
   const release = (event: PointerEvent): void => {
-    touching.delete(event.pointerId);
-    if (pinch) {
-      // The finger that stays down must not start dragging the chart sideways.
-      if (touching.size < 2) pinch = null;
-      return;
-    }
     if (!drag || event.pointerId !== drag.pointer) return;
     const dx = event.clientX - drag.x;
     const moved = drag.moved;
-    dropDrag();
+    drag = null;
+    slide(null);
+    delete host.dataset.dragging;
     // Dragging the chart to the right brings earlier readings into view.
     if (moved && event.type === 'pointerup') moveView((-dx / Math.max(1, host.clientWidth)) * RANGE_MS[state.range]!);
   };
@@ -723,12 +692,6 @@ $('live').addEventListener('click', () => moveView(Infinity));
   host.addEventListener(
     'wheel',
     (event) => {
-      // A pinch on a trackpad arrives as a scroll with Ctrl held, as does Ctrl and the wheel.
-      if (event.ctrlKey) {
-        event.preventDefault();
-        chart.zoomY(Math.exp(-event.deltaY * 0.01), event.clientY);
-        return;
-      }
       if (Math.abs(event.deltaX) <= Math.abs(event.deltaY)) return; // up and down still scrolls the page
       event.preventDefault();
       pushed += event.deltaX;

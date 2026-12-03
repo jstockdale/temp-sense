@@ -81,15 +81,48 @@ function fitRange(min: number, max: number): [number, number] {
   return [middle - span * 0.58, middle + span * 0.58];
 }
 
+/**
+ * The same axis zoomed in `zoom` times, anchored on the lowest reading: that
+ * reading keeps its place just above the bottom of the chart and the top
+ * comes down towards it. (Anchoring on the bottom of the fitted axis instead
+ * would spend the zoomed chart on the empty margin below the lowest reading.)
+ */
+function zoomedRange(min: number, max: number, zoom: number): [number, number] {
+  const [low, high] = fitRange(min, max);
+  if (zoom <= 1 || !Number.isFinite(min)) return [low, high];
+  const span = (high - low) / zoom;
+  // The lowest reading sits as far up the chart as it does when everything is fitted.
+  const bottom = min - span * ((min - low) / (high - low));
+  return [bottom, bottom + span];
+}
+
+/** Each press of "+" shows this much less of the axis. */
+const ZOOM_STEP = 1.6;
+/** The axis is never zoomed to less than this many degrees from bottom to top: below that it is all sensor noise. */
+const MIN_SPAN = 2;
+
+export interface ZoomState {
+  /** True while the axis shows less than everything. */
+  zoomed: boolean;
+  /** False once another step in would show less than MIN_SPAN degrees. */
+  canZoomIn: boolean;
+}
+
 export class HistoryChart {
   private plot: uPlot | null = null;
   private data: ChartData | null = null;
   private unit: Unit = 'C';
   private markers: Marker[] = [];
-  /** The temperature axis as the person has zoomed it, or null while it fits the data by itself. */
-  private manualY: { min: number; max: number } | null = null;
-  /** Called when the temperature axis becomes zoomed or goes back to fitting by itself. */
-  onZoomChange: ((zoomed: boolean) => void) | null = null;
+  /**
+   * How far the temperature axis is zoomed in. 1 fits everything; at 2 the
+   * axis covers half as many degrees, and so on. The lowest reading keeps
+   * its place near the bottom and the top comes down (zoomedRange), so a
+   * small change near the resting level fills the chart and a tall event
+   * runs off the top.
+   */
+  private zoom = 1;
+  /** Called whenever what the zoom buttons can do may have changed. */
+  onZoomChange: ((state: ZoomState) => void) | null = null;
   private readonly dots: HTMLElement[];
   private readonly observer: ResizeObserver;
 
@@ -120,8 +153,6 @@ export class HistoryChart {
   }
 
   set(data: ChartData, unit: Unit, markers: Marker[] = []): void {
-    // A zoom is in degrees of one unit; it means nothing in the other.
-    if (unit !== this.unit && this.manualY) this.setManualY(null);
     this.data = data;
     this.unit = unit;
     this.markers = markers;
@@ -129,92 +160,74 @@ export class HistoryChart {
       this.plot.batch(() => {
         this.plot!.setData(data.columns, false);
         this.plot!.setScale('x', { min: data.from, max: data.to });
-        if (this.manualY) this.plot!.setScale('y', this.manualY);
+        this.plot!.setScale('y', this.yRange());
       });
     } else {
       this.rebuild();
     }
+    this.onZoomChange?.(this.zoomState);
   }
 
-  /** True while the temperature axis is zoomed by hand. */
-  get zoomed(): boolean {
-    return this.manualY !== null;
+  /** What the zoom buttons can do right now. */
+  get zoomState(): ZoomState {
+    const zoom = this.effectiveZoom();
+    return { zoomed: zoom > 1, canZoomIn: zoom * ZOOM_STEP <= this.mostZoom() };
   }
 
-  /**
-   * Zooms the temperature axis by `factor` (above 1 zooms in) about the
-   * temperature at `clientY` on the screen. Without a `clientY` it zooms
-   * about the newest reading, or the middle if that is out of view: the
-   * usual wish is a closer look at what is happening now, with a taller
-   * event earlier in the chart allowed to run off the top.
-   */
-  zoomY(factor: number, clientY?: number): void {
-    const plot = this.plot;
-    // The zoom last asked for, if any: the plot applies a change a moment
-    // later, so its own figures lag behind a quick run of steps.
-    const scale = this.manualY ?? plot?.scales.y;
-    if (!plot || !scale || scale.min == null || scale.max == null || !(factor > 0)) return;
-    const min = scale.min;
-    const max = scale.max;
-    let anchor = (min + max) / 2;
-    if (clientY !== undefined) {
-      const value = plot.posToVal(clientY - plot.over.getBoundingClientRect().top, 'y');
-      if (Number.isFinite(value)) anchor = Math.min(max, Math.max(min, value));
-    } else {
-      const newest = this.newestObject();
-      if (newest !== null && newest > min && newest < max) anchor = newest;
-    }
-    // From a fifth of a degree up to a few thousand: beyond either there is nothing to see.
-    const span = Math.min(4000, Math.max(0.2, (max - min) / factor));
-    const below = (anchor - min) / (max - min);
-    this.setManualY({ min: anchor - span * below, max: anchor + span * (1 - below) });
+  /** One step closer: the top of the temperature axis comes down towards the lowest reading. */
+  zoomIn(): void {
+    if (this.zoomState.canZoomIn) this.setZoom(this.effectiveZoom() * ZOOM_STEP);
   }
 
-  /** Slides the zoomed temperature axis by `pixels` of the chart's height (positive moves the lines down). */
-  panY(pixels: number): void {
-    const plot = this.plot;
-    if (!plot || !this.manualY || plot.over.clientHeight === 0) return;
-    const shift = ((this.manualY.max - this.manualY.min) * pixels) / plot.over.clientHeight;
-    this.setManualY({ min: this.manualY.min + shift, max: this.manualY.max + shift });
+  /** One step back out, as far as fitting everything. */
+  zoomOut(): void {
+    this.setZoom(this.effectiveZoom() / ZOOM_STEP);
   }
 
   /** Back to fitting everything in view. */
   resetY(): void {
-    this.setManualY(null);
+    this.setZoom(1);
   }
 
-  private newestObject(): number | null {
-    const values = this.data?.columns[1];
-    if (!values) return null;
-    for (let i = values.length - 1; i >= 0; i--) {
-      const value = values[i];
-      if (typeof value === 'number') return value;
-    }
-    return null;
+  private setZoom(zoom: number): void {
+    this.zoom = zoom < 1.01 ? 1 : zoom;
+    this.plot?.setScale('y', this.yRange());
+    this.onZoomChange?.(this.zoomState);
   }
 
-  private setManualY(range: { min: number; max: number } | null): void {
-    const was = this.manualY !== null;
-    this.manualY = range;
-    if (this.plot) {
-      if (range) {
-        this.plot.setScale('y', range);
-      } else {
-        // Hand the axis back: give it the extremes of what is drawn and let the usual padding apply.
-        let low = Infinity;
-        let high = -Infinity;
-        for (const column of (this.data?.columns ?? []).slice(1)) {
-          for (const value of column) {
-            if (typeof value !== 'number') continue;
-            low = Math.min(low, value);
-            high = Math.max(high, value);
-          }
-        }
-        const [min, max] = fitRange(low, high);
-        this.plot.setScale('y', { min, max });
+  /** The furthest in the axis may go with what is on screen: down to MIN_SPAN degrees. */
+  private mostZoom(): number {
+    const [low, high] = fitRange(...this.extremes());
+    return Math.max(1, (high - low) / MIN_SPAN);
+  }
+
+  /**
+   * The zoom as applied to what is on screen now. The level asked for is
+   * kept when the range or the stretch of time changes, but a level that
+   * suited a chart with a tall event in it can be more than a flat stretch
+   * allows.
+   */
+  private effectiveZoom(): number {
+    return Math.min(this.zoom, this.mostZoom());
+  }
+
+  /** The lowest and highest values drawn, bands included. */
+  private extremes(): [number, number] {
+    let low = Infinity;
+    let high = -Infinity;
+    for (const column of (this.data?.columns ?? []).slice(1)) {
+      for (const value of column) {
+        if (typeof value !== 'number') continue;
+        low = Math.min(low, value);
+        high = Math.max(high, value);
       }
     }
-    if (was !== (range !== null)) this.onZoomChange?.(range !== null);
+    return [low, high];
+  }
+
+  private yRange(): { min: number; max: number } {
+    const [min, max] = zoomedRange(...this.extremes(), this.effectiveZoom());
+    return { min, max };
   }
 
   private rebuild(): void {
@@ -243,7 +256,7 @@ export class HistoryChart {
         x: { time: true, min: this.data.from, max: this.data.to },
         y: {
           // Room above and below, and never a span so small that sensor noise fills the plot.
-          range: (_plot, min, max) => (this.manualY ? [this.manualY.min, this.manualY.max] : fitRange(min, max)),
+          range: (_plot, min, max) => zoomedRange(min, max, this.effectiveZoom()),
         },
       },
       axes: [
@@ -327,12 +340,10 @@ export class HistoryChart {
       for (let at = values.length - 1; at >= 0; at--) {
         const value = values[at];
         if (value !== null && value !== undefined) {
-          return {
-            x: plot.valToPos(plot.data[0]![at]!, 'x', true),
-            y: plot.valToPos(value, 'y', true),
-            name: series.name,
-            color: colors[i]!,
-          };
+          const y = plot.valToPos(value, 'y', true);
+          // A line that has run off the top of a zoomed axis has no end to mark.
+          if (y < plot.bbox.top - 1 || y > plot.bbox.top + plot.bbox.height + 1) return null;
+          return { x: plot.valToPos(plot.data[0]![at]!, 'x', true), y, name: series.name, color: colors[i]! };
         }
       }
       return null;
