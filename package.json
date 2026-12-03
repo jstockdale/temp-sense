@@ -2,6 +2,7 @@
   "name": "temp-sense",
   "version": "0.1.0",
   "private": true,
+  "license": "GPL-3.0-only",
   "description": "Infrared temperature sensor (XIAO nRF52840 + MLX90614) with a local hub: web page, history, JSON API, MQTT.",
   "type": "module",
   "engines": {

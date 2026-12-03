@@ -1,13 +1,40 @@
 # temp-sense
 
-A non-contact temperature sensor you can point at something (a mug, a pan, a
-radiator, a 3D printer bed) and read from anywhere on the network.
+A non-contact temperature sensor you can point at something (a kettle, a pan,
+a mug, a radiator, a 3D printer bed) and read from anywhere on your network,
+with modes that turn the readings into something useful. The first mode times
+a pot of French press coffee from the kettle alone.
+
+> [!WARNING]
+> **Under heavy development and changing frequently.** The firmware, the
+> Bluetooth broadcast format, the HTTP API, the stored data and this document
+> can all change from one commit to the next, without notice or migration.
+> It runs one kitchen, not many. Expect rough edges, and please do not build
+> anything on it yet that you cannot afford to redo.
+
+| Heating, with a time-to-boil estimate | Full-screen view while the coffee brews |
+|---|---|
+| ![The sensor page while a kettle heats: three minutes to the boil, and the climb on the chart](docs/images/heating.png) | ![Full-screen countdown: brewing, 2 minutes 15 seconds until press](docs/images/brewing-full-screen.png) |
+
+![The sensor page at "Press now": the whole kettle run on the chart with lit, boil, off, pour and press marked, and the list of past coffee cycles](docs/images/press-now.png)
+
+(The screenshots are from the built-in simulator replaying a recorded boil;
+step 1 below runs the same thing.)
+
+## What it is
 
 - **Sensor**: a Seeed XIAO nRF52840 reading a Waveshare Infrared Temperature
-  Sensor (Melexis MLX90614) every 2 seconds.
+  Sensor (Melexis MLX90614) every 2 seconds, and broadcasting each reading
+  over Bluetooth. It runs from USB or a power bank.
 - **Hub**: a small Node program on any Linux machine with Bluetooth or a free
   USB port. It keeps the history and serves a web page, a JSON API, a live
   event stream, CSV, Prometheus metrics and (optionally) MQTT.
+- **Modes**: each sensor has a location and, if you like, a mode. **Coffee**
+  watches a kettle on a burner: it sees the burner lit, estimates the time to
+  the boil, sees the boil, the burner going off and the pour, and counts down
+  to pressing. More modes are planned.
+- **Home Assistant** picks the sensor up by itself, with no hub needed, because
+  the broadcast is in the open BTHome v2 format.
 
 ```
                      Bluetooth broadcast (BTHome v2)
@@ -22,6 +49,100 @@ radiator, a 3D printer bed) and read from anywhere on the network.
 The XIAO has Bluetooth but no Wi-Fi, which is why there is a hub. The sensor
 sends each reading both ways at once; the hub stores it once whichever way it
 arrives first.
+
+## Getting started
+
+### 1. Try the page without any hardware
+
+You need Node.js 22 or newer.
+
+```bash
+git clone https://github.com/jstockdale/temp-sense.git
+cd temp-sense
+npm install
+npm run build
+npm run sim:kettle
+```
+
+Open <http://localhost:8082/>. A recorded kettle boil plays back at its real
+speed, starting a few minutes into the heating, so within about ten minutes
+you see every step of Coffee mode.
+
+### 2. Build a sensor
+
+You need:
+
+- a Seeed XIAO nRF52840 (the plain one or the Sense);
+- a Waveshare Infrared Temperature Sensor (the MLX90614 board);
+- four wires and a USB-C cable.
+
+Wire it with USB unplugged ([Wiring](#wiring) has the picture and the
+reasons):
+
+| Sensor board | XIAO nRF52840 |
+|---|---|
+| VCC | 3V3 |
+| GND | GND |
+| SDA | D4 |
+| SCL | D5 |
+
+Install the build tools once ([Building the firmware: tools](#building-the-firmware-tools)),
+plug the XIAO in, and flash it:
+
+```bash
+firmware/build.sh upload
+```
+
+A short green flash every 2 seconds means it is reading and broadcasting.
+
+### 3. Run the hub
+
+On a Linux machine with Bluetooth, or with the sensor plugged into its USB:
+
+```bash
+npm start
+```
+
+Open <http://localhost:8080/>, or `http://<that machine's address>:8080/`
+from a phone. The page has no login: keep it on a network you trust
+([Hub](#hub) says exactly what anyone on the network can do).
+
+Two optional steps make it dependable:
+
+- `scripts/enable-bluetooth-monitoring.sh` lets the hub listen for broadcasts
+  continuously. Without it the hub falls back to restarting its scan every
+  few seconds, which hears fewer of them ([Bluetooth on Linux](#bluetooth-on-linux)
+  explains what the script changes and how to undo it).
+- `scripts/install-service.sh` keeps the hub running across restarts
+  ([Running as a service](#running-as-a-service)).
+
+### 4. Point it at something
+
+Aim the sensor at the thing to watch. It reports one temperature for
+everything in its wide field of view, so the closer it is, the more of that
+is your target ([What it measures](#what-it-measures)). Bare shiny metal
+reads far too low; a strip of masking tape on the spot helps.
+
+On the page, use **Edit** to give the sensor a name and a location, and the
+**Mode** menu to switch on Coffee if it is watching a kettle
+([Locations and modes](#locations-and-modes)).
+
+### 5. Home Assistant
+
+With Bluetooth set up in Home Assistant (a built-in adapter or a Bluetooth
+proxy in range), the sensor appears under Settings → Devices as a BTHome
+device with two temperatures. [Home Assistant](#home-assistant) has the
+details, and the MQTT route for when the hub should do the listening.
+
+## Contents
+
+- [Wiring](#wiring) · [What it measures](#what-it-measures)
+- [Firmware](#firmware) · [Settings that do not need a reflash](#settings-that-do-not-need-a-reflash) · [Power saving](#power-saving) · [Building the firmware: tools](#building-the-firmware-tools)
+- [Hub](#hub) · [Running as a service](#running-as-a-service)
+- [Locations and modes](#locations-and-modes) · [Coffee mode](#coffee-mode)
+- [Using the readings](#using-the-readings): [HTTP](#http), [Home Assistant](#home-assistant), [MQTT topics](#mqtt-topics), [Bluetooth, for your own receivers](#bluetooth-for-your-own-receivers)
+- [Bluetooth on Linux](#bluetooth-on-linux) · [How much gets through, and why](#how-much-gets-through-and-why)
+- [Tests](#tests) · [Sources](#sources) · [Licence](#licence)
 
 ## Wiring
 
@@ -51,35 +172,21 @@ Notes, with where each comes from:
 - **Use 3V3, not 5V.** The XIAO's pins are 3.3 V logic. The sensor needs its
   I2C lines to reach its own supply voltage less 0.1 V to count as high
   (datasheet table 7), so supply and logic should be the same rail.
-- **No extra resistors needed.** The firmware's I2C driver switches on the
-  nRF52840's internal pull-ups (Seeed core, `Wire_nRF52.cpp`). Melexis
-  recommends 3.3 kΩ pull-ups (datasheet figure 35); if the wires are longer
-  than about 20 cm and you see `bad_checksum` errors, add 3.3 kΩ to 4.7 kΩ
-  from SDA to 3V3 and from SCL to 3V3.
+- **No extra resistors needed.** The Waveshare board has pull-ups of its own
+  (see below), and the firmware's I2C driver also switches on the nRF52840's
+  internal ones (Seeed core, `Wire_nRF52.cpp`). A bare MLX90614 would want
+  3.3 kΩ from SDA to 3V3 and from SCL to 3V3 (datasheet figure 35).
 - **Keep the sensor powered whenever it is connected.** Its SDA and SCL pins
   have clamp diodes to its supply (datasheet 5.1), so an unpowered sensor
   drags the bus down.
 - **XIAO nRF52840 Sense** works identically. Its IMU is on a separate internal
   I2C bus, not on D4/D5.
 
-Not checked: Waveshare's own page for the board (their site refused automated
-reading), so whether the board carries its own regulator or pull-ups, and the
-exact chip variant, are unconfirmed. Waveshare sells it as the 3 V, 35°
-field-of-view part (MLX90614ESF-BCC) as far as I remember; the marking is on
-the metal can.
-
-### What it measures
-
-- **Object**: the average temperature of everything inside the sensor's cone
-  of view. For the 35° part the spot is about 0.63 × the distance across
-  (2 × tan 17.5°): 6 cm wide at 10 cm, 30 cm wide at 50 cm. Accuracy is only
-  specified when the target fills that spot (datasheet 4.3).
-- **Ambient**: the temperature of the sensor's own case.
-- Standard accuracy is ±0.5 °C around room temperature; typical noise for
-  this variant is 0.18 °C RMS (datasheet table 12).
-- The sensor assumes emissivity 1.0. Skin, water, paint, wood, food and most
-  plastics are close enough (0.9 to 0.98). **Bare shiny metal reads far too
-  low**; stick matt tape on it or paint a spot.
+The Waveshare board carries its own pull-up resistors, about 3.3 kΩ on each
+of SDA and SCL (measured with the firmware's `probe` command), which is what
+Melexis recommends. Waveshare's page for the board could not be read while
+this was written, so the exact chip variant is taken from the marking and the
+behaviour: the 3 V part with the 35° field of view (MLX90614ESF-BCC).
 
 ## Firmware
 
@@ -106,7 +213,7 @@ What you should see:
 - on USB serial (115200 baud), one JSON object per line:
 
   ```
-  {"type":"info","id":"DF:97:10:AE:5E:42","name":"temp-sense","fw":"0.1.0","period_ms":5000,"sensor":"ok","emissivity":1.000}
+  {"type":"info","id":"DF:97:10:AE:5E:42","name":"temp-sense","fw":"0.4.1","period_ms":2000,"power":"normal","adv_ms":250,"saved":true,"sensor":"ok","reset":"power_on","uptime_s":61,"emissivity":1.000}
   {"type":"reading","id":"DF:97:10:AE:5E:42","seq":3,"object_c":24.29,"ambient_c":25.79}
   {"type":"error","id":"DF:97:10:AE:5E:42","seq":4,"error":"no_ack"}
   ```
@@ -614,9 +721,7 @@ What follows from it:
 The method, for repeating it elsewhere: record the host's own Bluetooth
 traffic with `btmon -w`, pin a sniffer to one advertising channel beside it,
 and label every broadcast the sensor sent as heard or missed by each, using
-the packet id and the 2 s rhythm. `docs/bluetooth-loss-research-host.md` and
-`docs/bluetooth-loss-research-sensor.md` hold the background research on the
-chip, the kernel's scanning and the sensor's radio, with their sources.
+the packet id and the 2 s rhythm.
 
 Listening continuously takes radio time away from other Bluetooth use on the
 same adapter. If that matters on the hub machine, use USB there and set
@@ -648,3 +753,18 @@ BTHome format page.
   <https://www.melexis.com/-/media/files/documents/datasheets/mlx90614-datasheet-melexis.pdf>
 - Seeed XIAO nRF52840 pinout and Arduino setup: <https://wiki.seeedstudio.com/XIAO_BLE/>
 - BTHome v2 format: <https://bthome.io/format/>
+
+## Licence
+
+Copyright © 2026 John Stockdale.
+
+temp-sense is free software: you can redistribute it and modify it under the
+terms of the GNU General Public License, version 3, as published by the Free
+Software Foundation. It comes with no warranty. The full text is in
+[LICENSE](LICENSE).
+
+Everything in this repository was written for this project; no third-party
+source is included. The libraries it uses are fetched when you install (the
+npm packages, under MIT, ISC, BSD and Apache licences) or when you set up the
+firmware tools (the Seeed nRF52 Arduino core and Nordic's SoftDevice, under
+their own licences).
