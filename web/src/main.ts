@@ -388,8 +388,10 @@ function renderHistory(): void {
     .filter((event) => event.type in MARKER_LABELS)
     .map((event) => ({ time: event.time_ms, label: MARKER_LABELS[event.type]! }));
   chart.set(toChartData(history, state.unit, gapThreshold(history, sensor.period_ms)), state.unit, markers);
-  // Readings asked for a moment ago, drawn under a chart that has been pulled further since.
+  // Readings asked for a moment ago, drawn under a chart that has been pulled
+  // further since. Once no drag is going on, the axis is free to fit again.
   if (dragWindow) chart.showTime(dragWindow.from, dragWindow.to);
+  else chart.holdY(false);
 
   const averaged = history.count.some((n) => n > 1);
   // Scrolled back: lead with which stretch this is (to the minute), since it is not the present.
@@ -511,7 +513,10 @@ async function loadHistory(light = false): Promise<void> {
   } catch (error) {
     if (request.signal.aborted) return;
     // A chart left where it was dragged to goes back to what it has.
-    if (!dragWindow && state.history) chart.showTime(state.history.from_ms, state.history.to_ms);
+    if (!dragWindow && state.history) {
+      chart.showTime(state.history.from_ms, state.history.to_ms);
+      chart.holdY(false);
+    }
     console.warn('history failed', error);
   }
   // Keep the chart moving: reload once per bucket, at least every 10 s and at
@@ -701,8 +706,14 @@ $('live').addEventListener('click', () => moveView(Infinity));
     const dy = event.clientY - drag.y;
     if (drag.way === null) {
       if (Math.max(Math.abs(dx), Math.abs(dy)) < 8) return;
-      if (Math.abs(dx) >= Math.abs(dy)) drag.way = 'time';
-      else drag.way = chart.zoomState.zoomed ? 'temperature' : 'neither';
+      if (Math.abs(dx) >= Math.abs(dy)) {
+        drag.way = 'time';
+        // The temperature axis keeps still for the whole drag. In "Fit" it
+        // fits the new stretch once the drag is over; set by hand, it stays.
+        chart.holdY(true);
+      } else {
+        drag.way = chart.zoomState.zoomed ? 'temperature' : 'neither';
+      }
       if (drag.way !== 'neither') {
         host.setPointerCapture(event.pointerId);
         host.dataset.dragging = 'true';

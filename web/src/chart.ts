@@ -82,10 +82,11 @@ function fitRange(min: number, max: number): [number, number] {
 }
 
 /**
- * The same axis zoomed in `zoom` times, anchored on the lowest reading: that
- * reading keeps its place just above the bottom of the chart and the top
- * comes down towards it. (Anchoring on the bottom of the fitted axis instead
- * would spend the zoomed chart on the empty margin below the lowest reading.)
+ * The fitted axis zoomed in `zoom` times, anchored on the lowest reading:
+ * that reading keeps its place just above the bottom of the chart and the
+ * top comes down towards it. (Anchoring on the bottom of the fitted axis
+ * instead would spend the zoomed chart on the empty margin below the lowest
+ * reading.) This is where the first press of "+" starts from.
  */
 function zoomedRange(min: number, max: number, zoom: number): [number, number] {
   const [low, high] = fitRange(min, max);
@@ -114,18 +115,16 @@ export class HistoryChart {
   private unit: Unit = 'C';
   private markers: Marker[] = [];
   /**
-   * How far the temperature axis is zoomed in. 1 fits everything; at 2 the
-   * axis covers half as many degrees, and so on. The lowest reading keeps
-   * its place near the bottom and the top comes down (zoomedRange), so a
-   * small change near the resting level fills the chart and a tall event
-   * runs off the top.
+   * The temperature axis as the person has set it with "+", "-" or a drag,
+   * or null while it fits whatever is loaded by itself ("Fit"). Once set it
+   * is kept exactly, whatever readings come and go, until they change it.
    */
-  private zoom = 1;
+  private manual: { min: number; max: number } | null = null;
   /**
-   * How many degrees the zoomed axis has been slid up from where the zoom
-   * puts it, by dragging the chart. Always 0 while everything is fitted.
+   * While the chart is dragged through time in "Fit", the axis is held as it
+   * was when the drag began, so it does not jump about as readings load.
    */
-  private shift = 0;
+  private held: { min: number; max: number } | null = null;
   /** Called whenever what the zoom buttons can do may have changed. */
   onZoomChange: ((state: ZoomState) => void) | null = null;
   private readonly dots: HTMLElement[];
@@ -158,8 +157,13 @@ export class HistoryChart {
   }
 
   set(data: ChartData, unit: Unit, markers: Marker[] = []): void {
-    // A slide is in degrees of one unit; it means nothing in the other.
-    if (unit !== this.unit) this.shift = 0;
+    // An axis set by hand is in degrees of one unit: carry it over to the other.
+    if (unit !== this.unit) {
+      const convert = (c: number): number => (unit === 'F' ? (c * 9) / 5 + 32 : ((c - 32) * 5) / 9);
+      const carry = (range: { min: number; max: number } | null) => range && { min: convert(range.min), max: convert(range.max) };
+      this.manual = carry(this.manual);
+      this.held = carry(this.held);
+    }
     this.data = data;
     this.unit = unit;
     this.markers = markers;
@@ -189,59 +193,75 @@ export class HistoryChart {
 
   /** What the zoom buttons can do right now. */
   get zoomState(): ZoomState {
-    const zoom = this.effectiveZoom();
-    return { zoomed: zoom > 1, canZoomIn: zoom * ZOOM_STEP <= this.mostZoom() };
+    const { min, max } = this.manual ?? this.fitted();
+    return { zoomed: this.manual !== null, canZoomIn: (max - min) / ZOOM_STEP >= MIN_SPAN };
   }
 
-  /** One step closer: the top of the temperature axis comes down towards the lowest reading. */
+  /**
+   * One step closer. From "Fit", the lowest reading keeps its place near the
+   * bottom and the top comes down towards it; after that the bottom of the
+   * axis stays exactly where it is.
+   */
   zoomIn(): void {
-    if (this.zoomState.canZoomIn) this.setZoom(this.effectiveZoom() * ZOOM_STEP);
+    if (!this.zoomState.canZoomIn) return;
+    if (this.manual) {
+      this.setManual({ min: this.manual.min, max: this.manual.min + (this.manual.max - this.manual.min) / ZOOM_STEP });
+    } else {
+      const [min, max] = zoomedRange(...this.extremes(), ZOOM_STEP);
+      this.setManual({ min, max });
+    }
   }
 
-  /** One step back out, as far as fitting everything. */
+  /** One step back out, keeping the bottom of the axis; once that would show everything, back to "Fit". */
   zoomOut(): void {
-    this.setZoom(this.effectiveZoom() / ZOOM_STEP);
+    if (!this.manual) return;
+    const span = (this.manual.max - this.manual.min) * ZOOM_STEP;
+    const fit = this.fitted();
+    this.setManual(span >= (fit.max - fit.min) * 0.999 ? null : { min: this.manual.min, max: this.manual.min + span });
   }
 
   /** Back to fitting everything in view. */
   resetY(): void {
-    this.setZoom(1);
-  }
-
-  private setZoom(zoom: number): void {
-    this.zoom = zoom < 1.01 ? 1 : zoom;
-    if (this.zoom === 1) this.shift = 0;
-    this.plot?.setScale('y', this.yRange());
-    this.onZoomChange?.(this.zoomState);
+    this.setManual(null);
   }
 
   /**
    * Slides a zoomed temperature axis as the chart is dragged: `pixels` down
-   * the screen brings higher temperatures into view. Does nothing while
-   * everything is fitted, since nothing is out of view then.
+   * the screen brings higher temperatures into view. Does nothing in "Fit",
+   * since nothing is out of view then.
    */
   panY(pixels: number): void {
     const plot = this.plot;
-    if (!plot || this.effectiveZoom() <= 1 || plot.over.clientHeight === 0) return;
-    const { min, max } = this.yRange();
-    this.shift += ((max - min) * pixels) / plot.over.clientHeight;
-    plot.setScale('y', this.yRange());
-  }
-
-  /** The furthest in the axis may go with what is on screen: down to MIN_SPAN degrees. */
-  private mostZoom(): number {
-    const [low, high] = fitRange(...this.extremes());
-    return Math.max(1, (high - low) / MIN_SPAN);
+    if (!plot || !this.manual || plot.over.clientHeight === 0) return;
+    const span = this.manual.max - this.manual.min;
+    // It may be slid until half of it is beyond everything there is to see, and no further.
+    const fit = this.fitted();
+    const min = Math.min(fit.max - span / 2, Math.max(fit.min - span / 2, this.manual.min + (span * pixels) / plot.over.clientHeight));
+    this.setManual({ min, max: min + span });
   }
 
   /**
-   * The zoom as applied to what is on screen now. The level asked for is
-   * kept when the range or the stretch of time changes, but a level that
-   * suited a chart with a tall event in it can be more than a flat stretch
-   * allows.
+   * Holds the axis as it is (true) while the chart is dragged through time,
+   * and lets it fit the readings again (false) once the drag is over. An
+   * axis set by hand does not move in either case.
    */
-  private effectiveZoom(): number {
-    return Math.min(this.zoom, this.mostZoom());
+  holdY(hold: boolean): void {
+    const now = this.plot?.scales.y;
+    this.held = hold && !this.manual && now?.min != null && now.max != null ? { min: now.min, max: now.max } : null;
+    if (!hold) this.plot?.setScale('y', this.yRange());
+  }
+
+  private setManual(range: { min: number; max: number } | null): void {
+    this.manual = range;
+    this.held = null;
+    this.plot?.setScale('y', this.yRange());
+    this.onZoomChange?.(this.zoomState);
+  }
+
+  /** The axis that fits everything loaded. */
+  private fitted(): { min: number; max: number } {
+    const [min, max] = fitRange(...this.extremes());
+    return { min, max };
   }
 
   /** The lowest and highest values drawn, bands included. */
@@ -259,20 +279,7 @@ export class HistoryChart {
   }
 
   private yRange(): { min: number; max: number } {
-    const [min, max] = this.rangeFor(...this.extremes());
-    return { min, max };
-  }
-
-  /** The axis for readings from `low` to `high`: fitted, zoomed, and slid as far as it has been dragged. */
-  private rangeFor(low: number, high: number): [number, number] {
-    const zoom = this.effectiveZoom();
-    const [min, max] = zoomedRange(low, high, zoom);
-    if (zoom <= 1) return [min, max];
-    // The window may be slid until half of it is beyond everything there is to see, and no further.
-    const [fitLow, fitHigh] = fitRange(low, high);
-    const half = (max - min) / 2;
-    this.shift = Math.min(fitHigh + half - max, Math.max(fitLow - half - min, this.shift));
-    return [min + this.shift, max + this.shift];
+    return this.manual ?? this.held ?? this.fitted();
   }
 
   private rebuild(): void {
