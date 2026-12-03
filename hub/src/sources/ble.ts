@@ -28,7 +28,9 @@
 //    made the controller stop filtering.
 
 import dbus from 'dbus-next';
-import { BTHOME_UUID, parseTempSenseAdvert } from '../bthome.js';
+import { BTHOME_UUID, parseTempSenseAdvert, type TempSenseAdvert } from '../bthome.js';
+import { HISTORY_COMPANY_ID, parseHistory, type AdvertHistory } from '../history.js';
+import { GapFiller } from './fill.js';
 import type { ReadingSource, SourceHandlers } from '../types.js';
 
 type Variant = { signature: string; value: unknown };
@@ -166,6 +168,22 @@ interface Device {
   rssi: number | null;
   /** The name last passed to handlers.info, so it is only reported when it changes. */
   reportedName: string | null;
+  /** The newest "recent readings" element heard (firmware 0.4 and later). */
+  history: AdvertHistory | null;
+  /** The newest reading broadcast heard, for a history element that arrives after it. */
+  advert: TempSenseAdvert | null;
+  filler: GapFiller;
+  /** The reading interval last passed to handlers.info. */
+  reportedPeriodMs: number | null;
+}
+
+/** The history element out of a device's ManufacturerData property, if it is there. */
+export function historyFrom(manufacturerData: unknown): AdvertHistory | null {
+  if (typeof manufacturerData !== 'object' || manufacturerData === null) return null;
+  // The property is a dictionary keyed by company id; dbus-next gives the keys as text.
+  const entry = (manufacturerData as Record<string, Variant | undefined>)[String(HISTORY_COMPANY_ID)];
+  const bytes = entry?.value;
+  return bytes instanceof Uint8Array ? parseHistory(bytes) : null;
 }
 
 export class BleSource implements ReadingSource {
@@ -417,7 +435,7 @@ export class BleSource implements ReadingSource {
   private noteName(path: string, properties: Properties): Device {
     let device = this.devices.get(path);
     if (!device) {
-      device = { name: null, rssi: null, reportedName: null };
+      device = { name: null, rssi: null, reportedName: null, history: null, advert: null, filler: new GapFiller(), reportedPeriodMs: null };
       this.devices.set(path, device);
     }
     if (typeof properties.Name?.value === 'string') device.name = properties.Name.value;
@@ -428,10 +446,17 @@ export class BleSource implements ReadingSource {
 
   private onDevice(path: string, properties: Properties): void {
     const device = this.noteName(path, properties);
+    // BlueZ reports the properties that changed. The two that matter usually
+    // change together, but either can arrive without the other.
+    const history = properties.ManufacturerData ? historyFrom(properties.ManufacturerData.value) : undefined;
+    if (history !== undefined) device.history = history;
     const serviceData = properties.ServiceData?.value as Record<string, Variant> | undefined;
     const bytes = serviceData?.[BTHOME_UUID]?.value;
-    if (!(bytes instanceof Uint8Array)) return;
-    const advert = parseTempSenseAdvert(bytes);
+    const heard = bytes instanceof Uint8Array ? parseTempSenseAdvert(bytes) : null;
+    if (heard) device.advert = heard;
+    // A history element on its own is only of use if it belongs to the reading heard last.
+    else if (!history || history.seq !== device.advert?.packetId) return;
+    const advert = device.advert;
     const sensorId = addressFromPath(path);
     if (!advert || !sensorId) return;
 
@@ -439,15 +464,23 @@ export class BleSource implements ReadingSource {
       device.reportedName = device.name;
       this.handlers.info({ sensorId, name: device.name });
     }
-    this.handlers.reading({
-      sensorId,
-      seq: advert.packetId,
-      objectC: advert.objectC,
-      ambientC: advert.ambientC,
-      source: 'ble',
-      rssi: device.rssi,
-      time: this.now(),
-    });
+    for (const reading of device.filler.advert(advert, device.history, this.now())) {
+      this.handlers.reading({
+        sensorId,
+        seq: reading.seq,
+        objectC: reading.objectC,
+        ambientC: reading.ambientC,
+        source: 'ble',
+        rssi: reading.filled ? null : device.rssi,
+        time: reading.time,
+        ...(reading.filled ? { filled: true } : {}),
+      });
+    }
+    const periodMs = device.filler.periodMs;
+    if (periodMs !== null && periodMs !== device.reportedPeriodMs) {
+      device.reportedPeriodMs = periodMs;
+      this.handlers.info({ sensorId, periodMs });
+    }
   }
 
   // ------------------------------------------------------------ connection

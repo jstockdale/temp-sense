@@ -96,14 +96,15 @@ async function main(): Promise<void> {
   if (config.sim !== 'off') sources.push(new SimSource(handlers));
   if (kettleReplay) sources.push(new KettleReplaySource(handlers, kettleReplay.samples, kettleReplay.startAt));
   if (config.ble.enabled) sources.push(new BleSource(handlers, config.ble));
-  if (config.serial !== 'off') sources.push(new SerialSource(handlers, config.serial));
+  const serial = config.serial !== 'off' ? new SerialSource(handlers, config.serial) : null;
+  if (serial) sources.push(serial);
   if (sources.length === 0) log('warning: every source is switched off; the hub will only serve stored history');
   for (const source of sources) await source.start();
 
   const mqtt = config.mqtt ? new MqttBridge(ingest, { ...config.mqtt, log }) : null;
   mqtt?.start();
 
-  const app = buildServer({ ingest, store, modes, webDir: config.webDir });
+  const app = buildServer({ ingest, store, modes, device: serial, webDir: config.webDir });
   await app.listen({ host: config.host, port: config.port });
   log(`http: listening on http://${config.host === '0.0.0.0' ? 'localhost' : config.host}:${config.port}/`);
 

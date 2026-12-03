@@ -8,12 +8,12 @@
 // "#/s/<id>/focus" its full-screen view.
 
 import {
-  fetchEvents, fetchHistory, fetchModes, fetchSensors, saveSettings, sendCommand,
-  type EventJson, type HistoryJson, type ReadingJson, type SensorJson,
+  fetchEvents, fetchHistory, fetchModes, fetchSensors, saveDeviceSettings, saveSettings, sendCommand,
+  type DevicePatch, type EventJson, type HistoryJson, type ReadingJson, type SensorJson,
 } from './api.js';
 import { formatTime, gapThreshold, HistoryChart, toChartData, type Marker } from './chart.js';
 import { ModePanel, type Action, type PanelHost } from './mode-panel.js';
-import { chime, setSound, soundOn } from './sound.js';
+import { chime, setSound, soundOn, boilChime, pressCadence } from './sound.js';
 import { formatAge, formatBucket, formatClock, formatSpan, formatTemperature, parseSteep, type Unit } from './units.js';
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -68,6 +68,7 @@ const state = {
   /** The last mode state seen for each sensor, to notice "press now" arriving. */
   lastState: new Map<string, string>(),
   lastChime: 0,
+  lastBoilChime: 0,
 };
 
 const hubNow = (): number => Date.now() + state.clockOffset;
@@ -152,9 +153,9 @@ function noteSensor(sensor: SensorJson): void {
   if (before !== undefined && before !== now && sensor.id === shownSensor()?.id) void loadHistory();
 }
 
-function ring(): void {
+function ring(times = 1): void {
   state.lastChime = Date.now();
-  chime();
+  chime(times);
 }
 
 function make<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] {
@@ -285,7 +286,16 @@ function renderAge(sensor: SensorJson | null): void {
       const heard = sensor.heard[source];
       return heard !== undefined && sensor.latest!.time_ms - Date.parse(heard) < 30_000;
     };
-    if (recent('ble')) parts.push(sensor.rssi === null ? 'Bluetooth' : `Bluetooth ${sensor.rssi} dBm`);
+    if (recent('ble')) {
+      let text = sensor.rssi === null ? 'Bluetooth' : `Bluetooth ${sensor.rssi} dBm`;
+      // Once there is a minute of readings to judge by, say how complete they are.
+      const delivery = sensor.delivery;
+      if (delivery && delivery.window_s >= 60) {
+        text += `, ${Math.floor(delivery.percent)}% of readings`;
+        if (delivery.filled > 0) text += ` (${Math.round((100 * delivery.filled) / delivery.received)}% recovered)`;
+      }
+      parts.push(text);
+    }
     if (recent('serial')) parts.push('USB');
     if (recent('sim')) parts.push('Simulated');
   }
@@ -381,13 +391,16 @@ function renderCycles(sensor: SensorJson): void {
   for (const event of [...state.cycles].reverse()) {
     const d = event.detail;
     const started = typeof d.heating_at === 'number' ? d.heating_at : typeof d.pour_at === 'number' ? d.pour_at : event.time_ms;
+    // The real press time where "Pressed" was tapped, otherwise when the timer said to press.
+    const pressed = typeof d.pressed_at === 'number' ? d.pressed_at : d.press_at;
     const cells = [
-      formatTime(started, 86_400_001),
+      // "about": the sensor came on after the burner was lit, and the time was worked out from the climb.
+      (d.heating_estimated === true ? 'about ' : '') + formatTime(started, 86_400_001),
       span(d.heating_at, d.boil_at),
       span(d.boil_at, d.burner_off_at),
       span(d.burner_off_at, d.pour_at),
-      span(d.pour_at, d.press_at),
-      span(d.heating_at, d.press_at),
+      span(d.pour_at, pressed) + (typeof d.pressed_at === 'number' ? '' : typeof d.press_at === 'number' ? ' (timer)' : ''),
+      span(d.heating_at, pressed),
     ];
     const row = document.createElement('tr');
     cells.forEach((text, column) => row.append(make('td', column > 0 ? 'num' : '', text)));
@@ -395,8 +408,8 @@ function renderCycles(sensor: SensorJson): void {
   }
   $('cycles-note').textContent =
     state.cycles.length === 0
-      ? 'None in the last 30 days. A cycle is listed once its steep timer has finished.'
-      : 'The last 30 days, newest first. A dash means that step was not seen.';
+      ? 'None in the last 30 days. A cycle is listed once its brew timer has finished.'
+      : 'The last 30 days, newest first. A dash means that step was not seen. Brew is pour to press where "Pressed" was tapped, otherwise the timer\'s length.';
 }
 
 async function loadHistory(): Promise<void> {
@@ -499,10 +512,22 @@ function render(): void {
 /** Once a second: countdowns, ages, and a repeated chime while a press is waiting. */
 function tick(): void {
   render();
-  const waiting = [...state.sensors.values()].some(
-    (sensor) => sensor.mode?.state === 'press' && hubNow() - (sensor.mode.cycle.press_at_ms ?? 0) < 3 * 60_000,
-  );
-  if (waiting && Date.now() - state.lastChime >= 30_000) ring();
+  // The longest-waiting press sets the pace: gently at first, then harder to ignore.
+  let waited = -1;
+  let boiling = -1;
+  for (const sensor of state.sensors.values()) {
+    const mode = sensor.mode;
+    if (mode?.state === 'press' && mode.cycle.press_at_ms !== null) waited = Math.max(waited, hubNow() - mode.cycle.press_at_ms);
+    if (mode?.state === 'boiling' && mode.cycle.boil_at_ms !== null) boiling = Math.max(boiling, hubNow() - mode.cycle.boil_at_ms);
+  }
+  const cadence = pressCadence(waited);
+  if (cadence) {
+    if (Date.now() - state.lastChime >= cadence.everyMs) ring(cadence.times);
+  } else if (boiling >= 0 && boiling < 4 * 60_000 && Date.now() - state.lastBoilChime >= 30_000) {
+    // A kettle left boiling: say so when it is noticed, then every half minute for a few minutes.
+    state.lastBoilChime = Date.now();
+    boilChime();
+  }
 }
 
 // ------------------------------------------------------------------ data
@@ -570,7 +595,7 @@ $<HTMLSelectElement>('mode-select').addEventListener('change', (event) => {
     .catch((error: unknown) => window.alert(`Could not change the mode: ${(error as Error).message}`));
 });
 
-// Settings dialog: name, location, what it watches, and the steep time.
+// Settings dialog: name, location, what it watches, and the brew time.
 const dialog = $<HTMLDialogElement>('settings-dialog');
 $('edit-button').addEventListener('click', () => {
   const sensor = shownSensor();
@@ -581,6 +606,27 @@ $('edit-button').addEventListener('click', () => {
   $<HTMLInputElement>('field-watching').value = sensor.watching ?? '';
   $('field-steep-row').hidden = sensor.mode === null;
   $<HTMLInputElement>('field-steep').value = sensor.mode ? formatClock(sensor.mode.steep_seconds) : '';
+
+  // Settings kept on the sensor can only be changed while the hub can reach it.
+  // The interval the sensor has declared, else the hub's own estimate, which
+  // jitters by a fraction of a second and so is shown to the nearest second.
+  const reachable = sensor.settable !== null;
+  $<HTMLInputElement>('field-interval').value =
+    sensor.period_ms !== null
+      ? String(sensor.period_ms / 1000)
+      : sensor.observed_ms !== null
+        ? String(Math.max(1, Math.round(sensor.observed_ms / 1000)))
+        : '';
+  $<HTMLInputElement>('field-interval').defaultValue = $<HTMLInputElement>('field-interval').value;
+  $<HTMLInputElement>('field-power').checked = sensor.power_save === true;
+  $<HTMLInputElement>('field-device-name').value = sensor.device_name ?? '';
+  for (const id of ['field-interval', 'field-power', 'field-device-name']) $<HTMLInputElement>(id).disabled = !reachable;
+  $('device-hint').textContent =
+    sensor.settable === 'usb'
+      ? 'Connected by USB: changes are saved on the sensor at once.'
+      : sensor.settable === 'bluetooth'
+        ? 'Paired over Bluetooth: changes are sent to the sensor and saved there.'
+        : "Plug the sensor into the hub's USB port to change these.";
   $('settings-error').hidden = true;
   dialog.showModal();
 });
@@ -603,12 +649,32 @@ $('settings-form').addEventListener('submit', (event) => {
   if (sensor.mode) {
     const steep = parseSteep($<HTMLInputElement>('field-steep').value);
     if (steep === null) {
-      fail('Write the steep time as minutes:seconds, such as 3:30.');
+      fail('Write the brew time as minutes:seconds, such as 3:30.');
       return;
     }
     patch.steep_seconds = steep;
   }
-  saveSettings(sensor.id, patch)
+  // Only what was changed is sent to the sensor, and only if it can be reached.
+  const device: DevicePatch = {};
+  if (sensor.settable !== null) {
+    const field = $<HTMLInputElement>('field-interval');
+    // Sent only if the person changed what the dialog opened with.
+    if (field.value.trim() !== '' && field.value !== field.defaultValue) {
+      const seconds = Number(field.value);
+      if (!Number.isFinite(seconds) || seconds < 1 || seconds > 300) {
+        fail('The reading interval must be from 1 to 300 seconds.');
+        return;
+      }
+      device.period_ms = Math.round(seconds * 1000);
+    }
+    const saving = $<HTMLInputElement>('field-power').checked;
+    if (saving !== (sensor.power_save === true)) device.power_save = saving;
+    const broadcast = $<HTMLInputElement>('field-device-name').value.trim();
+    if (broadcast !== '' && broadcast !== sensor.device_name) device.device_name = broadcast;
+  }
+  const onSensor = Object.keys(device).length > 0 ? saveDeviceSettings(sensor.id, device) : Promise.resolve(sensor);
+  onSensor
+    .then(() => saveSettings(sensor.id, patch))
     .then((saved) => {
       noteSensor(saved);
       dialog.close();

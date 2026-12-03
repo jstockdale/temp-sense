@@ -22,6 +22,8 @@ export interface Sample {
   time: number;
   /** Object temperature in degrees Celsius. */
   value: number;
+  /** The sensor's own temperature in degrees Celsius, where known. */
+  ambient?: number;
 }
 
 export interface ModeEvent {
@@ -52,13 +54,20 @@ export type CoffeeState = 'idle' | 'heating' | 'boiling' | 'resting' | 'steeping
 /** The moments of one kettle-to-press cycle. Null where it has not happened (yet). */
 export interface CoffeeCycle {
   heatingAt: number | null;
+  /**
+   * True when the sensor only came on after the burner was lit, so heatingAt
+   * is worked out from the climb that was seen and not from seeing it start.
+   */
+  heatingEstimated: boolean;
   boilAt: number | null;
   burnerOffAt: number | null;
   pourAt: number | null;
   /** True if a person started the steep timer by hand. */
   pourManual: boolean;
   pressAt: number | null;
-  /** When someone tapped "Done", or the cycle timed out. */
+  /** When someone tapped "Pressed": the moment the coffee was actually pressed. */
+  pressedAt: number | null;
+  /** When someone tapped "Pressed" or "Dismiss", or the cycle timed out. */
   endedAt: number | null;
 }
 
@@ -72,6 +81,13 @@ export interface CoffeeView {
   boilEta: number | null;
   /** How far the reading has climbed towards the boil, 0 to 1, while heating. */
   progress: number | null;
+  /**
+   * While heating: true when the reading has climbed well past the level this
+   * kettle has boiled at before and is still climbing, so that level is no
+   * guide this time (the sensor or the kettle has probably been moved) and
+   * there is no estimate until the reading levels off.
+   */
+  levelPassed: boolean;
   /** While heating: false until it has been confirmed as a burner and not something passing. */
   confirmed: boolean;
   /** True while the kettle is off the burner. */
@@ -131,12 +147,28 @@ const K = {
   offDrop: 1.2,
   /** A jump of this much either way is the kettle leaving or returning (run: 9 to 12 degC). */
   liftStep: 4,
+  /** Readings further apart than this mean the sensor was off or out of reach in between. */
+  wakeGapMs: 2 * MINUTE,
+  /** A climb found within this long of the sensor coming on may have begun before it. */
+  lateWithinMs: 5 * MINUTE,
+  /** ... if the first reading then stood this far above a cold kettle's (a warm stove alone: up to 1.6). */
+  lateRise: 2.5,
+  /** How long after "the climb, followed back, meets the resting level" the burner was really lit. */
+  ignitionLeadMs: 50 * SECOND,
+  /** The lit time is never put more than this long before the sensor came on. */
+  lateMaxMs: 15 * MINUTE,
   /** An estimate of the boil time is not shown before the climb has lasted this long. */
   etaAfterMs: 90 * SECOND,
   /** The estimate uses the slope of this much of the most recent climb. */
   etaWindowMs: 2 * MINUTE,
   /** A boil only counts towards a learned plateau if it is within this of the last one. */
   plateauTolerance: 3,
+  /**
+   * A boil at a quite different level replaces the learned one only if the
+   * climb to it took at least this long. The recorded kettle runs took 6.3 to
+   * 8.6 minutes; the frying pan took 2.
+   */
+  relearnMinMs: 4 * MINUTE,
   /** After "press now", the cycle closes by itself after this long. */
   pressTimeoutMs: 10 * MINUTE,
   /** A kettle left off the heat and not poured is forgotten after this long. */
@@ -167,7 +199,7 @@ function fitLine(samples: Sample[]): { slope: number; at: (time: number) => numb
 }
 
 const emptyCycle = (): CoffeeCycle => ({
-  heatingAt: null, boilAt: null, burnerOffAt: null, pourAt: null, pourManual: false, pressAt: null, endedAt: null,
+  heatingAt: null, heatingEstimated: false, boilAt: null, burnerOffAt: null, pourAt: null, pourManual: false, pressAt: null, pressedAt: null, endedAt: null,
 });
 
 export class CoffeeMode {
@@ -191,6 +223,11 @@ export class CoffeeMode {
    */
   private resume: { state: 'resting' | 'press'; since: number; cycle: CoffeeCycle } | null = null;
   private boilEta: number | null = null;
+  private levelPassed = false;
+  /** The first reading after the sensor was silent for a while: when, its value, and the resting level to compare it with. */
+  private woke: { at: number; first: number; base: number | null } | null = null;
+  /** Set while heating if the climb was already under way when the sensor came on. */
+  private late: { wokeAt: number; base: number } | null = null;
   /** Boiling: readings taken on the plateau. */
   private plateau: number[] = [];
   /** Boiling: a first reading below the plateau, waiting for a second to confirm the burner is off. */
@@ -233,6 +270,15 @@ export class CoffeeMode {
   /** A new reading. Returns what it revealed. */
   push(sample: Sample): ModeEvent[] {
     const events = this.advance(sample.time);
+    const previous = this.samples[this.samples.length - 1];
+    if (!previous || sample.time - previous.time > K.wakeGapMs) {
+      // The sensor has just come on (or come back). What a cold kettle would
+      // read now: what it read before a short silence, or else the sensor's
+      // own temperature, which a kettle left alone settles to within a few
+      // tenths of a degree (a night of readings: -0.3 to +0.2 degC apart).
+      const recentlyIdle = previous !== undefined && this.state === 'idle' && sample.time - previous.time < 30 * MINUTE && this.home.length > 0;
+      this.woke = { at: sample.time, first: sample.value, base: recentlyIdle ? median(this.home) : (sample.ambient ?? null) };
+    }
     this.samples.push(sample);
     const cutoff = sample.time - K.bufferMs;
     while (this.samples.length > 0 && this.samples[0]!.time < cutoff) this.samples.shift();
@@ -290,8 +336,14 @@ export class CoffeeMode {
       this.cycle.pressAt = null;
       this.enter('steeping', now);
       events.push({ time: now, type: 'pour', manual: true, detail: {} });
-    } else if (action === 'done' && (this.state === 'steeping' || this.state === 'press')) {
+    } else if (action === 'pressed' && (this.state === 'steeping' || this.state === 'press')) {
+      // "I am pressing it now": the real brew time is from the pour to this.
+      this.cycle.pressedAt = now;
       events.push({ time: now, type: 'pressed', manual: true, detail: {} });
+      this.finish(now, 'pressed', events);
+    } else if (action === 'done' && (this.state === 'steeping' || this.state === 'press')) {
+      // Put away without saying when it was pressed.
+      events.push({ time: now, type: 'dismissed', manual: true, detail: {} });
       this.finish(now, 'done', events);
     } else if (action === 'reset' && this.state !== 'idle') {
       events.push({ time: now, type: 'reset', manual: true, detail: { from: this.state } });
@@ -305,7 +357,8 @@ export class CoffeeMode {
     const plateau = this.calibration.plateauC;
     const latest = this.samples[this.samples.length - 1];
     let progress: number | null = null;
-    if (this.state === 'heating' && plateau !== null && latest && plateau > this.baseC) {
+    const levelPassed = this.state === 'heating' && this.levelPassed;
+    if (this.state === 'heating' && plateau !== null && latest && plateau > this.baseC && !levelPassed) {
       progress = Math.min(1, Math.max(0, (latest.value - this.baseC) / (plateau - this.baseC)));
     }
     return {
@@ -315,6 +368,7 @@ export class CoffeeMode {
       cycle: { ...this.cycle, pressAt: this.pressAt() },
       boilEta: this.state === 'heating' && this.boilEta !== null ? Math.max(this.boilEta, now) : null,
       progress,
+      levelPassed,
       confirmed: this.state !== 'heating' || this.heatingConfirmed,
       kettleAway: this.away !== null,
       steepSeconds: this.config.steepSeconds,
@@ -338,6 +392,7 @@ export class CoffeeMode {
       this.home = [];
       this.away = null;
       this.boilEta = null;
+      this.levelPassed = false;
     }
   }
 
@@ -358,11 +413,13 @@ export class CoffeeMode {
       detail: {
         how,
         heating_at: this.cycle.heatingAt,
+        heating_estimated: this.cycle.heatingEstimated,
         boil_at: this.cycle.boilAt,
         burner_off_at: this.cycle.burnerOffAt,
         pour_at: this.cycle.pourAt,
         pour_manual: this.cycle.pourManual,
         press_at: this.cycle.pressAt,
+        pressed_at: this.cycle.pressedAt,
       },
     });
     this.lastCycle = this.cycle;
@@ -412,8 +469,19 @@ export class CoffeeMode {
         ? { state: this.state, since: this.since, cycle: { ...this.cycle } }
         : null;
     this.cycle = emptyCycle();
-    this.cycle.heatingAt = start;
-    this.baseC = low;
+    // Was the burner already lit when the sensor came on? Then the first
+    // reading it took stood well above where a cold kettle reads, and there
+    // has been no time for it to get there since. The start of the climb is
+    // then worked out afterwards (see where the heating is confirmed); until
+    // then the earliest it can be vouched for is the first reading.
+    const woke = this.woke;
+    this.late =
+      woke && woke.base !== null && sample.time - woke.at <= K.lateWithinMs && woke.first - woke.base >= K.lateRise
+        ? { wokeAt: woke.at, base: woke.base }
+        : null;
+    this.cycle.heatingAt = this.late ? this.late.wokeAt : start;
+    this.cycle.heatingEstimated = this.late !== null;
+    this.baseC = this.late ? this.late.base : low;
     this.heatingConfirmed = false;
     this.plateau = [];
     this.enter('heating', start);
@@ -457,7 +525,25 @@ export class CoffeeMode {
           this.cycle = next;
         }
         this.resume = null;
-        events.push({ time: start, type: 'heating', manual: false, detail: { from_c: round(this.baseC) } });
+        if (this.late) {
+          // Follow the climb seen so far back down to the resting level. In
+          // the two runs seen from the start, such a line met the resting
+          // level 39 to 62 s before the burner was really lit, because
+          // lighting it lifts the reading by a couple of degrees at once; so
+          // the burner was lit about 50 s after where the line says.
+          const seen = fitLine(this.samples.filter((s) => s.time >= this.late!.wokeAt));
+          if (seen && seen.slope > 0) {
+            const crossed = this.late.wokeAt - (seen.at(this.late.wokeAt) - this.late.base) / seen.slope;
+            const lit = Math.max(crossed + K.ignitionLeadMs, this.late.wokeAt - K.lateMaxMs);
+            this.cycle.heatingAt = Math.round(Math.min(this.late.wokeAt, lit));
+          }
+          events.push({
+            time: this.cycle.heatingAt!, type: 'heating', manual: false,
+            detail: { from_c: round(this.baseC), estimated: true, seen_from: this.late.wokeAt },
+          });
+        } else {
+          events.push({ time: start, type: 'heating', manual: false, detail: { from_c: round(this.baseC) } });
+        }
       }
     }
 
@@ -469,8 +555,16 @@ export class CoffeeMode {
     const lately = fitLine(this.samples.filter((s) => s.time >= Math.max(start + 15 * SECOND, sample.time - K.etaWindowMs)));
     const plateau = this.calibration.plateauC;
     this.boilEta = null;
+    this.levelPassed = false;
     if (lately && plateau !== null && elapsed >= K.etaAfterMs && lately.slope * MINUTE > 0.3) {
-      this.boilEta = sample.time + (plateau - lately.at(sample.time)) / lately.slope;
+      // The level this kettle boiled at before only predicts the boil while
+      // the reading is short of it. A reading that climbs on well past it
+      // shows the level does not hold this time: in the fourth recorded run
+      // the sensor had been taken down and put back, the same boil read 58
+      // degC instead of 45, and an estimate aimed at 45 said "any moment" for
+      // the last three and a half minutes of the climb.
+      if (lately.at(sample.time) > plateau + K.plateauTolerance) this.levelPassed = true;
+      else this.boilEta = sample.time + (plateau - lately.at(sample.time)) / lately.slope;
     }
 
     if (!this.heatingConfirmed || elapsed < K.boilMinMs || rise < K.boilMinRise || !climb) return;
@@ -601,9 +695,19 @@ export class CoffeeMode {
   private learnPlateau(level: number): void {
     const known = this.calibration.plateauC;
     if (known !== null && Math.abs(level - known) > K.plateauTolerance && this.calibration.runs >= 2) {
-      // Far from what this kettle usually reads: a different fill, a moved
-      // sensor, or not a real boil. Lean towards it slowly.
-      this.calibration = { plateauC: round(known * 0.8 + level * 0.2), runs: this.calibration.runs + 1 };
+      // Far from what this kettle usually reads. Boils of one kettle seen
+      // from one place agree to within a degree or so, so this is a step
+      // change, not scatter, and averaging it in would leave the estimate
+      // wrong for many runs. Which kind of step decides what to do.
+      const climbMs = (this.cycle.boilAt ?? 0) - (this.cycle.heatingAt ?? 0);
+      if (climbMs < K.relearnMinMs) {
+        // Not a kettle of water coming to the boil: a frying pan reached its
+        // "plateau" two minutes after the burner was lit. Learn nothing.
+        return;
+      }
+      // A full-length climb to a new level: the sensor or the kettle has
+      // moved. Take the new level, and hold it loosely until it is seen again.
+      this.calibration = { plateauC: round(level), runs: 1 };
     } else {
       this.calibration = {
         plateauC: round(known === null ? level : known * 0.6 + level * 0.4),

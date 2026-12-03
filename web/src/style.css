@@ -797,3 +797,39 @@ dialog form {
   padding-top: 4px;
   border-top: 1px solid var(--grid);
 }
+
+.device-fields {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  min-width: 0;
+}
+.device-fields legend {
+  padding: 0 6px;
+  font-size: 13px;
+  color: var(--text-2);
+}
+.form-hint {
+  font-size: 13px;
+  color: var(--text-2);
+}
+.check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 14px;
+  color: var(--text-2);
+}
+.check input {
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  flex: none;
+}
+.field input:disabled,
+.check input:disabled {
+  opacity: 0.55;
+}

@@ -44,7 +44,7 @@ export interface SettingsPatch {
 }
 
 /** Which manual events replay as which command. */
-const COMMAND_OF_EVENT: Record<string, string> = { pour: 'pour', pressed: 'done', reset: 'reset' };
+const COMMAND_OF_EVENT: Record<string, string> = { pour: 'pour', pressed: 'pressed', dismissed: 'done', reset: 'reset' };
 
 const REPLAY_MS = 6 * 60 * 60 * 1000;
 
@@ -177,7 +177,7 @@ export class ModeManager extends EventEmitter<{ change: [sensorId: string] }> {
     for (const step of steps) {
       const before = engine.getCalibration();
       const events = step.reading
-        ? engine.push({ time: step.reading.time, value: step.reading.objectC })
+        ? engine.push({ time: step.reading.time, value: step.reading.objectC, ambient: step.reading.ambientC })
         : engine.command(step.time, step.command!);
       detected.push(...events.filter((event) => !event.manual));
       this.keepCalibration(sensorId, running, before, step.time);
@@ -194,7 +194,7 @@ export class ModeManager extends EventEmitter<{ change: [sensorId: string] }> {
     const running = this.running.get(reading.sensorId);
     if (!running) return;
     const before = running.engine.getCalibration();
-    const events = running.engine.push({ time: reading.time, value: reading.objectC });
+    const events = running.engine.push({ time: reading.time, value: reading.objectC, ambient: reading.ambientC });
     this.record(reading.sensorId, running, events, reading.time, before);
   }
 

@@ -205,6 +205,16 @@ export class Store {
     return row ?? null;
   }
 
+  /** The individual readings taken at or after `from`, oldest first. */
+  since(sensorId: string, from: number): Reading[] {
+    return this.db
+      .prepare(
+        `SELECT sensor_id AS sensorId, time, object_c AS objectC, ambient_c AS ambientC, seq, source, rssi
+         FROM readings WHERE sensor_id = ? AND time >= ? ORDER BY time`,
+      )
+      .all(sensorId, from) as Reading[];
+  }
+
   /**
    * Readings from `from` (inclusive) to `to` (exclusive), averaged into at most
    * about `maxPoints` buckets. Buckets with no readings are left out, so a gap

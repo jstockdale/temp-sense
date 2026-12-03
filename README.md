@@ -118,6 +118,66 @@ After three failed reads in a row the firmware stops broadcasting, so
 listeners see the sensor go quiet instead of an old value that looks live. A
 watchdog restarts the board if the main loop ever stalls for 20 s.
 
+### Settings that do not need a reflash
+
+Three things can be changed on a running sensor and are saved in its internal
+flash: how often it reads, power saving, and the name it broadcasts. With the
+sensor plugged into the hub by USB, the page's Edit dialog has them under
+"Kept on the sensor". They are also plain text commands on the USB serial
+port (115200 baud, one per line), so any serial console works:
+
+| Command | |
+|---|---|
+| `get` | report the settings |
+| `set period_ms 5000` | read every 5 s (1000 to 300000) |
+| `set power save` / `set power normal` | power saving on / off |
+| `set name kettle` | broadcast name, up to 13 characters; the sensor restarts to apply it |
+| `reset` | back to the built-in defaults |
+| `reboot` | restart |
+| `probe` | measure the pull-up resistors on the I2C lines (see below) |
+
+Each is answered with one JSON line: the settings as they now are, or
+`{"type":"reply","ok":false,"message":"..."}` saying what was wrong.
+
+### Power saving
+
+The processor already sleeps between readings, and the radio is only on for
+a few milliseconds per broadcast. What draws power all the time is the
+infrared sensor itself: 1.3 mA typical, against 2 µA in its sleep mode
+(datasheet table 7). So power saving does three things: puts the infrared
+sensor to sleep after each reading and wakes it for the next, broadcasts each
+reading five times instead of eight (and no more often than once a second),
+and stops the status LED flashing.
+
+What it costs: waking takes about a third of a second per reading, and the
+first measurement after waking skips the sensor's smoothing filter (datasheet
+4.1.4.3.11), so readings should be somewhat noisier.
+
+Rough arithmetic for the infrared sensor alone, from the datasheet figures:
+awake for 0.35 s of every interval, it averages about 0.09 mA at a 5 s
+interval and 0.015 mA at 30 s, against 1.3 mA when always on.
+
+What has not been measured:
+
+- **Any current.** There was no meter to hand. The figures above are
+  datasheet arithmetic for one part; the board's regulator, the XIAO's flash
+  chip and the radio add to them.
+- **Whether sleep helps on this sensor board at all.** The datasheet says
+  the clock line must be held low during sleep (5.7). If the Waveshare board
+  has its own pull-up resistor on that line, holding it low draws current
+  through the resistor. `probe` answers that: it reads each I2C line against
+  the chip's internal 13 kΩ pull-down, and a result near 0 mV means there is
+  no resistor on the board.
+
+Power saving is for a battery wired to the XIAO's battery pads. A USB power
+bank is the wrong partner for it: most switch themselves off when the load is
+this small (one here cut out after about half an hour even without power
+saving).
+
+Long intervals and modes: Coffee mode's timings assume a reading every few
+seconds. At 10 s or more it will still follow a boil, but the pour and
+burner-off are only known to within an interval.
+
 ### Building the firmware: tools
 
 `build.sh` needs `arduino-cli` with Seeed's nRF52 core, and `adafruit-nrfutil`:
@@ -240,15 +300,30 @@ it works out:
 | Boiling | the climb stops and the reading sits flat |
 | Burner off | a drop of a degree or two within one reading |
 | Poured | a jump of several degrees within one reading as the kettle is lifted |
-| Press | pour time plus the steep time (3 min 30 s unless changed under Edit) |
+| Press | pour time plus the brew time (3 min 30 s unless changed under Edit) |
 
 When it is time to press, the panel inverts and says "Press now", the browser
 tab's title changes, and the page chimes if "Sound" has been switched on
-(browsers only allow sound after a tap on the page). "Done" closes the cycle
-and adds it to the list of past cycles with how long each part took.
+(browsers only allow sound after a tap on the page): every 10 s for the first
+minute, then twice over every 6 s until five minutes have passed, then twice
+every half minute until the hub closes the cycle by itself at ten minutes. A
+kettle left boiling gets two level notes when the boil is noticed and every
+half minute after, for four minutes.
 
-Every automatic step has a manual way round it: "Start steep timer" starts or
-restarts the steep from now, "Not heating" and "Cancel" clear a wrong guess.
+"Pressed" closes the cycle and records that moment as the real press time;
+"Dismiss" closes it without one. Either way it joins the list of past cycles
+with how long each part took; the Brew column is pour to press where
+"Pressed" was tapped, and otherwise the timer's length, marked "(timer)".
+
+If the sensor only comes on after the burner was lit, the first reading
+already stands well above the sensor's own temperature (a kettle left alone
+reads within a few tenths of a degree of it). The mode then works the lit
+time out by following the climb it does see back down to that level, and
+shows it as "about". On the two runs seen from the start, with their first
+one to three minutes cut off, that came out between 39 s early and 43 s late.
+
+Every automatic step has a manual way round it: "Start brew timer" starts or
+restarts the brew from now, "Not heating" and "Cancel" clear a wrong guess.
 
 What to know about how far to trust it:
 
@@ -256,6 +331,12 @@ What to know about how far to trust it:
   test fixture). On that run it placed the boil 6 s after the person at the
   stove called it and the pour within a second of their message. Other
   kettles, burners, fill levels and sensor positions have not been tried.
+- The time-to-boil estimate aims at the reading this kettle boiled at last
+  time, and that reading depends on how much of the sensor's view the kettle
+  fills. **Moving the sensor or the kettle changes it**: after the sensor was
+  taken down and put back, the same boil read 58 degC instead of 45. The mode
+  notices when the reading climbs well past the old level, says there is no
+  estimate this time, and takes the new level from that boil.
 - The time-to-boil estimate needs one earlier boil to learn from, so the first
   boil with a kettle shows elapsed time only. On the recorded run, replayed
   with its own plateau, the estimate was about a minute late at two minutes in
@@ -266,7 +347,7 @@ What to know about how far to trust it:
 - With a reading every 2 s the pour is timed to about a second. On a hub
   that cannot receive every broadcast (see "Bluetooth on Linux") readings
   arrive less evenly and a very quick pour could still be missed; that is
-  what "Start steep timer" is for.
+  what "Start brew timer" is for.
 - "Heating" appears within about 30 s of lighting, as a guess marked "still
   checking", because half a minute of one number cannot tell a burner from
   someone leaning in. The guess is dropped if the reading falls back or stops
@@ -286,7 +367,8 @@ What to know about how far to trust it:
 | `GET /api/sensors/<id>/events?range=24h` | what a sensor's mode has seen (`heating`, `boil`, `burner_off`, `pour`, `press_due`, `cycle`, ...) and what people pressed (`manual: true`) |
 | `GET /api/modes` | the modes a sensor can be put in |
 | `PUT /api/sensors/<id>/settings` | set any of `name`, `location`, `watching`, `mode` (`"coffee"` or `null`), `steep_seconds`. JSON body. |
-| `POST /api/sensors/<id>/command` | `{"action": "pour"}` starts the steep timer now, `"done"` closes the cycle, `"reset"` clears it. JSON body. |
+| `PUT /api/sensors/<id>/device` | settings kept on the sensor itself: `period_ms`, `power_save`, `device_name`. Answers 409 unless the hub can reach the sensor (`settable` in `/api/sensors` says how: `"usb"` or `null`). JSON body. |
+| `POST /api/sensors/<id>/command` | `{"action": "pour"}` starts the brew timer now, `"pressed"` closes the cycle and records the press time, `"done"` closes it without one, `"reset"` clears it. JSON body. |
 | `GET /api/history?range=24h` | averaged history as columns: `time_ms`, `count`, `object_c.{mean,min,max}`, `ambient_c.{mean,min,max}`. `range` takes `s`, `m`, `h`, `d`; or give `from` and `to` (ISO 8601 or epoch milliseconds). `points` sets how many buckets at most (default 600). |
 | `GET /api/export.csv?range=24h` | individual readings as CSV |
 | `GET /api/stream` | server-sent events: `reading` for each new reading, `sensor` when a sensor's state changes |
@@ -371,9 +453,11 @@ With the default prefix and a sensor whose address is `DF:97:10:AE:5E:42`:
 ### Bluetooth, for your own receivers
 
 The sensor takes a reading every 2 s and broadcasts the newest one every
-250 ms (so each reading goes out eight times) as a non-connectable
-advertisement:
-flags, the name, and BTHome v2 service data (UUID `0xFCD2`):
+250 ms (so each reading goes out eight times) as a non-connectable,
+non-scannable advertisement of exactly 31 bytes. It only ever transmits.
+
+Every broadcast begins with the flags and BTHome v2 service data
+(UUID `0xFCD2`):
 
 ```
 40          not encrypted, BTHome version 2
@@ -382,13 +466,36 @@ flags, the name, and BTHome v2 service data (UUID `0xFCD2`):
 02 ll hh    ambient temperature, same encoding
 ```
 
+From firmware 0.4 the remaining 15 bytes hold one of two things.
+
+Seven readings in eight carry the four readings before them, as
+manufacturer data under company id `0xFFFF` (reserved for private use;
+BTHome receivers ignore it):
+
+```
+pp          the packet id again, so a receiver can check the two belong together
+ll hh       the reading interval, in units of 10 ms
+ll hh  x4   object temperature of the previous reading, the one before, and so
+            on: signed 16-bit, 0.01 °C; 0x8000 where there was no reading
+```
+
+Every eighth reading, starting with the first after power-on, carries the
+sensor's name instead (complete local name, then zeros to fill the 31 bytes),
+so that Home Assistant and phones can show it.
+
+The history is what makes the link dependable: no receiver hears every
+broadcast (the next section has the measurements), but any one broadcast
+heard in ten seconds delivers the last five readings. `hub/src/sources/fill.ts`
+is a reference for using it, including how to work out when each reading was
+taken from the ones that happen to be heard.
+
 Readings are not encrypted: anyone in radio range can read the temperature.
 
 ## Bluetooth on Linux
 
-The sensor sends each reading eight times, so the radio side has plenty of
-margin. What decides how many readings the hub gets is how Linux's Bluetooth
-service (BlueZ) is asked to listen. The hub knows two ways and uses the better
+Two things decide how many readings the hub gets: how Linux's Bluetooth
+service (BlueZ) is asked to listen, covered first, and how much of the time
+the machine's radio is free to listen at all, covered after it. The hub knows two ways and uses the better
 one it finds; its log says which.
 
 **Advertisement monitor (every reading).** The hub registers a monitor and
@@ -438,9 +545,78 @@ Things found on the way that may save someone time:
   devices nearby; the hub ignores anything that is not a temp-sense payload.
 - The monitor's `RSSISamplingPeriod` has to be 0 ("all advertisements");
   BlueZ's default of 255 passes on only the first from each device.
-- These numbers are from one machine at close range. Further away, fewer of
-  the eight repeats get through and some readings will be missed; that has
-  not been measured yet.
+- The table above was measured with nothing else using the adapter. That
+  turned out to matter a great deal; see below.
+
+### How much gets through, and why
+
+"Readings received" hides how many individual broadcasts are lost, because
+each reading is sent eight times. Counting broadcasts one by one (2026-12-03,
+sensor one room away, arriving at the tablet at -53 to -58 dBm, which is a
+strong signal) gave this:
+
+| Receiver | Wi-Fi band | Music over Bluetooth | Broadcasts heard |
+|---|---|---|---|
+| nRF52840 dongle beside the tablet, one channel | n/a | n/a | 49 to 86%, depending on the channel |
+| Tablet's own radio | 5 GHz | paused | 69% |
+| Tablet's own radio | 2.4 GHz | paused | 51 to 58% |
+| Tablet's own radio | 5 GHz | playing | 29% |
+| Tablet's own radio | 2.4 GHz | playing | 10 to 19% |
+
+Four separate things take their share, and none of them is the sensor (its
+eight repeats were all found on the air, on schedule):
+
+1. **Other devices.** Each of the three advertising channels here carried 210
+   to 235 packets a second from other devices, and 11 to 18% of those arrived
+   damaged. A receiver doing nothing else still lost one broadcast in seven on
+   its two good channels. On the third the signal was about 15 dB weaker at
+   the dongle's position and half were lost; that is the room's reflections,
+   and moves if either end moves.
+2. **Wi-Fi on 2.4 GHz sharing the radio.** The tablet's Wi-Fi and Bluetooth
+   are one chip (Qualcomm FastConnect 7900) and take turns on the 2.4 GHz
+   band. The Wi-Fi driver's `coex_abort_mpdu_cnt` counter (transmissions given
+   up to make way for Bluetooth) was climbing by about 70 a second. Linux's
+   `ath12k` driver sends the chip no coexistence settings, so the firmware's
+   defaults apply.
+3. **Bluetooth audio.** A radio cannot listen while it transmits. The
+   headphones were on the SBC-XQ codec: one 857-byte packet every 13.3 ms,
+   514 kbit/s. That alone more than halves what the radio hears.
+
+4. **Any other Bluetooth connection the machine keeps open.** The tablet's
+   stylus holds a connection with the shortest interval Bluetooth allows,
+   7.5 ms. Folding the arrival times of all advertising reports on that
+   period shows about 1.75 ms of every 7.5 ms in which nothing is ever
+   received: the radio is away serving the stylus 133 times a second. That
+   costs close to a quarter of what would otherwise be heard, and it is the
+   whole difference between the tablet with music paused on 5 GHz (64 to 69%)
+   and the dongle's good channels (84 to 86%). Checking for this needs
+   nothing but a capture: a connection's interval is in
+   `/var/lib/bluetooth/<adapter>/<device>/info` under `[ConnectionParameters]`,
+   in units of 1.25 ms.
+
+Scan settings, on the other hand, made no difference in the clean case:
+scanning with or without the long-range (Coded) mode, and scan windows of
+10 ms, 60 ms and 1 s, all gave 64 to 67%.
+
+What follows from it:
+
+- With firmware 0.4, the hub fills in missed readings from later broadcasts.
+  At the worst rate above (one broadcast in eight heard) that still delivers
+  every reading; the test suite checks exactly that case. The page shows the
+  share of readings delivered over the last ten minutes, and how many of them
+  were recovered this way; `/metrics` has the same as
+  `temp_sense_delivery_ratio`.
+- On a machine like this one, putting Wi-Fi on 5 GHz and using a lighter
+  audio codec both help, and neither is required.
+- A receiver with nothing else to do (a USB Bluetooth dongle, or another
+  machine) hears far more than a tablet that is also playing music.
+
+The method, for repeating it elsewhere: record the host's own Bluetooth
+traffic with `btmon -w`, pin a sniffer to one advertising channel beside it,
+and label every broadcast the sensor sent as heard or missed by each, using
+the packet id and the 2 s rhythm. `docs/bluetooth-loss-research-host.md` and
+`docs/bluetooth-loss-research-sensor.md` hold the background research on the
+chip, the kernel's scanning and the sensor's radio, with their sources.
 
 Listening continuously takes radio time away from other Bluetooth use on the
 same adapter. If that matters on the hub machine, use USB there and set

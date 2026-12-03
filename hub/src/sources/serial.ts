@@ -2,12 +2,19 @@
 // prints one JSON object per line; see parseLine for the three kinds.
 
 import { ReadlineParser, SerialPort } from 'serialport';
-import type { Reading, ReadingSource, SensorFault, SensorInfo, SourceHandlers } from '../types.js';
+import type {
+  DeviceControl, DeviceLink, DeviceSettingsPatch, Reading, ReadingSource, SensorFault, SensorInfo, SourceHandlers,
+} from '../types.js';
 
 export type SerialLine =
   | { kind: 'reading'; reading: Omit<Reading, 'time' | 'source' | 'rssi'> }
-  | { kind: 'info'; info: SensorInfo }
-  | { kind: 'fault'; fault: Omit<SensorFault, 'time'> };
+  /** `answer` is true when the line is the sensor's answer to a command rather than its routine description. */
+  | { kind: 'info'; info: SensorInfo; answer: boolean }
+  | { kind: 'fault'; fault: Omit<SensorFault, 'time'> }
+  /** The sensor's verdict on a command it could not carry out, or a plain acknowledgement. */
+  | { kind: 'reply'; sensorId: string; ok: boolean; message: string }
+  /** The answer to a diagnostic command (probe, sleeptest): for a person to read, so kept as text. */
+  | { kind: 'diagnostic'; sensorId: string; name: string; text: string };
 
 const ADDRESS = /^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/;
 
@@ -32,13 +39,24 @@ export function parseLine(line: string): SerialLine | null {
     if (!Number.isFinite(v.object_c) || !Number.isFinite(v.ambient_c)) return null;
     return { kind: 'reading', reading: { sensorId, seq: v.seq as number, objectC: v.object_c, ambientC: v.ambient_c } };
   }
-  if (v.type === 'info') {
+  if (v.type === 'info' || v.type === 'settings') {
     const info: SensorInfo = { sensorId };
     if (typeof v.name === 'string') info.name = v.name;
     if (typeof v.fw === 'string') info.firmware = v.fw;
     if (typeof v.period_ms === 'number' && v.period_ms > 0) info.periodMs = v.period_ms;
     if (typeof v.emissivity === 'number' && v.emissivity > 0) info.emissivity = v.emissivity;
-    return { kind: 'info', info };
+    if (v.power === 'save' || v.power === 'normal') info.powerSave = v.power === 'save';
+    if (typeof v.reset === 'string' && /^[a-z_]{1,24}$/.test(v.reset)) info.resetReason = v.reset;
+    if (typeof v.uptime_s === 'number' && v.uptime_s >= 0) info.uptimeS = v.uptime_s;
+    return { kind: 'info', info, answer: v.type === 'settings' };
+  }
+  if (v.type === 'reply') {
+    if (typeof v.ok !== 'boolean' || typeof v.message !== 'string') return null;
+    return { kind: 'reply', sensorId, ok: v.ok, message: v.message };
+  }
+  if (v.type === 'probe' || v.type === 'sleeptest') {
+    const { type: name, id: _id, ...rest } = v;
+    return { kind: 'diagnostic', sensorId, name: name as string, text: JSON.stringify(rest) };
   }
   if (v.type === 'error') {
     if (typeof v.error !== 'string') return null;
@@ -63,11 +81,27 @@ export async function findXiao(): Promise<string | null> {
   return match?.path ?? null;
 }
 
-export class SerialSource implements ReadingSource {
+/** The commands that make a sensor match a patch, in the order to send them. */
+export function commandsFor(patch: DeviceSettingsPatch): string[] {
+  const commands: string[] = [];
+  if (patch.periodMs !== undefined) commands.push(`set period_ms ${Math.round(patch.periodMs)}`);
+  if (patch.powerSave !== undefined) commands.push(`set power ${patch.powerSave ? 'save' : 'normal'}`);
+  // Last, because the sensor restarts after a change of name.
+  if (patch.name !== undefined) commands.push(`set name ${patch.name}`);
+  return commands;
+}
+
+const ANSWER_MS = 3_000;
+
+export class SerialSource implements ReadingSource, DeviceControl {
   private port: SerialPort | null = null;
   private timer: NodeJS.Timeout | null = null;
   private stopped = false;
   private waitingLogged = false;
+  /** The sensor on the other end of the cable, once it has said who it is. */
+  private sensorId: string | null = null;
+  /** The command the sensor has yet to answer. One at a time. */
+  private awaiting: { resolve: () => void; reject: (error: Error) => void; timer: NodeJS.Timeout } | null = null;
 
   constructor(
     private readonly handlers: SourceHandlers,
@@ -130,6 +164,8 @@ export class SerialSource implements ReadingSource {
     port.on('close', () => {
       if (this.port !== port) return;
       this.port = null;
+      this.sensorId = null;
+      this.settle(new Error('the sensor was unplugged before it answered'));
       this.handlers.log(`usb: ${path} closed`);
       this.retryLater();
     });
@@ -139,12 +175,65 @@ export class SerialSource implements ReadingSource {
     const parsed = parseLine(line);
     if (!parsed) return;
     const time = this.now();
-    if (parsed.kind === 'reading') {
-      this.handlers.reading({ ...parsed.reading, source: 'serial', rssi: null, time });
-    } else if (parsed.kind === 'info') {
-      this.handlers.info(parsed.info);
-    } else {
-      this.handlers.fault({ ...parsed.fault, time });
+    switch (parsed.kind) {
+      case 'reading':
+        this.sensorId = parsed.reading.sensorId;
+        this.handlers.reading({ ...parsed.reading, source: 'serial', rssi: null, time });
+        break;
+      case 'info':
+        this.sensorId = parsed.info.sensorId;
+        this.handlers.info(parsed.info);
+        if (parsed.answer) this.settle(null);
+        break;
+      case 'fault':
+        this.sensorId = parsed.fault.sensorId;
+        this.handlers.fault({ ...parsed.fault, time });
+        break;
+      case 'reply':
+        if (!parsed.ok) this.settle(new Error(parsed.message));
+        break;
+      case 'diagnostic':
+        this.handlers.log(`usb: ${parsed.name} on ${parsed.sensorId}: ${parsed.text}`);
+        break;
     }
+  }
+
+  // ------------------------------------------------------- device settings
+
+  link(sensorId: string): DeviceLink | null {
+    return this.port?.isOpen && this.sensorId === sensorId ? 'usb' : null;
+  }
+
+  async apply(sensorId: string, patch: DeviceSettingsPatch): Promise<void> {
+    for (const command of commandsFor(patch)) {
+      if (this.link(sensorId) !== 'usb') throw new Error('the sensor is not plugged into the hub by USB');
+      await this.send(command);
+    }
+  }
+
+  /** Sends one command and waits for the sensor to answer it. */
+  private send(command: string): Promise<void> {
+    const port = this.port;
+    if (!port?.isOpen) return Promise.reject(new Error('the sensor is not plugged into the hub by USB'));
+    if (this.awaiting) return Promise.reject(new Error('the sensor is still answering the previous command'));
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => this.settle(new Error('the sensor did not answer (its firmware may be too old for settings)')),
+        ANSWER_MS,
+      );
+      this.awaiting = { resolve, reject, timer };
+      port.write(`${command}\n`, (error) => {
+        if (error) this.settle(new Error(`could not write to the sensor: ${error.message}`));
+      });
+    });
+  }
+
+  private settle(error: Error | null): void {
+    const awaiting = this.awaiting;
+    if (!awaiting) return;
+    this.awaiting = null;
+    clearTimeout(awaiting.timer);
+    if (error) awaiting.reject(error);
+    else awaiting.resolve();
   }
 }

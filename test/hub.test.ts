@@ -3,9 +3,9 @@ import { parseBthome, parseTempSenseAdvert } from '../hub/src/bthome.js';
 import { loadConfig } from '../hub/src/config.js';
 import { Ingest } from '../hub/src/ingest.js';
 import { ModeManager } from '../hub/src/modes/manager.js';
-import { buildServer, parseDuration, parseTime } from '../hub/src/server.js';
+import { buildServer, devicePatch, parseDuration, parseTime } from '../hub/src/server.js';
 import { addressFromPath, monitorProperties, usableRssi } from '../hub/src/sources/ble.js';
-import { parseLine } from '../hub/src/sources/serial.js';
+import { commandsFor, parseLine } from '../hub/src/sources/serial.js';
 import { simulate, simulatedHistory, SIM_SENSOR_ID } from '../hub/src/sources/sim.js';
 import { chooseBucket, Store } from '../hub/src/store.js';
 import type { Reading } from '../hub/src/types.js';
@@ -69,12 +69,44 @@ describe('USB line parsing', () => {
       parseLine('{"type":"info","id":"DF:97:10:AE:5E:42","name":"temp-sense","fw":"0.1.0","period_ms":5000,"sensor":"ok","emissivity":1.000}'),
     ).toEqual({
       kind: 'info',
+      answer: false,
       info: { sensorId: SENSOR, name: 'temp-sense', firmware: '0.1.0', periodMs: 5000, emissivity: 1 },
     });
     expect(parseLine('{"type":"error","id":"DF:97:10:AE:5E:42","seq":9,"error":"no_ack"}')).toEqual({
       kind: 'fault',
       fault: { sensorId: SENSOR, error: 'no_ack' },
     });
+  });
+
+  it('reads the lines firmware 0.3 adds: settings answers, replies and the pull-up probe', () => {
+    expect(
+      parseLine('{"type":"settings","id":"DF:97:10:AE:5E:42","name":"stove","fw":"0.3.0","period_ms":5000,"power":"save","adv_ms":1000,"saved":true,"sensor":"ok","emissivity":1.000}'),
+    ).toEqual({
+      kind: 'info',
+      answer: true,
+      info: { sensorId: SENSOR, name: 'stove', firmware: '0.3.0', periodMs: 5000, emissivity: 1, powerSave: true },
+    });
+    expect(parseLine('{"type":"info","id":"DF:97:10:AE:5E:42","name":"stove","fw":"0.3.0","period_ms":2000,"power":"normal"}')).toMatchObject({
+      kind: 'info', answer: false, info: { powerSave: false },
+    });
+    expect(parseLine('{"type":"reply","id":"DF:97:10:AE:5E:42","ok":false,"message":"power must be normal or save"}')).toEqual({
+      kind: 'reply', sensorId: SENSOR, ok: false, message: 'power must be normal or save',
+    });
+    expect(parseLine('{"type":"probe","id":"DF:97:10:AE:5E:42","sda_mv":12,"scl_mv":1870}')).toEqual({
+      kind: 'diagnostic', sensorId: SENSOR, name: 'probe', text: '{"sda_mv":12,"scl_mv":1870}',
+    });
+    expect(parseLine('{"type":"sleeptest","id":"DF:97:10:AE:5E:42","pass":true}')).toMatchObject({
+      kind: 'diagnostic', name: 'sleeptest', text: '{"pass":true}',
+    });
+    expect(parseLine('{"type":"reply","id":"DF:97:10:AE:5E:42","ok":"yes"}')).toBeNull();
+  });
+
+  it('turns a change of settings into commands, name last because it restarts the sensor', () => {
+    expect(commandsFor({ name: 'stove', powerSave: true, periodMs: 5000 })).toEqual([
+      'set period_ms 5000', 'set power save', 'set name stove',
+    ]);
+    expect(commandsFor({ powerSave: false })).toEqual(['set power normal']);
+    expect(commandsFor({})).toEqual([]);
   });
 
   it('rejects anything else', () => {
@@ -191,6 +223,30 @@ describe('ingest', () => {
     expect(restarted.reading(reading({ seq: 123, time: T0 + 2000 }))).toBe(false);
     expect(restarted.reading(reading({ seq: 124, time: T0 + 5000 }))).toBe(true);
     expect([...store.readings(SENSOR, 0, T0 + 10_000)]).toHaveLength(2);
+  });
+
+  it('keeps one row for a reading that is repeated for minutes, as a slow sensor does', () => {
+    const { store, ingest } = setup();
+    // A sensor set to read every 5 minutes broadcasts each reading until the next.
+    expect(ingest.reading(reading({ seq: 9, time: T0 }))).toBe(true);
+    for (let s = 1; s < 300; s += 7) expect(ingest.reading(reading({ seq: 9, time: T0 + s * 1000 }))).toBe(false);
+    expect(ingest.reading(reading({ seq: 10, time: T0 + 300_000 }))).toBe(true);
+    expect(ingest.reading(reading({ seq: 10, time: T0 + 599_000 }))).toBe(false);
+    expect([...store.readings(SENSOR, 0, T0 + 900_000)]).toHaveLength(2);
+  });
+
+  it('gives a slow sensor three of its own intervals before calling it offline', () => {
+    const { ingest } = setup();
+    for (let i = 0; i < 4; i++) ingest.reading(reading({ seq: i, time: T0 + i * 120_000 }));
+    const sensor = ingest.sensor(SENSOR)!;
+    expect(sensor.observedMs).toBe(120_000);
+    const last = T0 + 3 * 120_000;
+    expect(ingest.isOnline(sensor, last + 350_000)).toBe(true); // well past the usual 60 s
+    expect(ingest.isOnline(sensor, last + 370_000)).toBe(false);
+    // An interval the sensor has declared wins over the observed one.
+    ingest.info({ sensorId: SENSOR, periodMs: 5000, powerSave: true });
+    expect(ingest.sensor(SENSOR)).toMatchObject({ periodMs: 5000, powerSave: true });
+    expect(ingest.isOnline(ingest.sensor(SENSOR)!, last + 61_000)).toBe(false);
   });
 
   it('refuses values that are not numbers', () => {
@@ -342,6 +398,64 @@ describe('HTTP API', () => {
     later.ingest.reading(reading({ time: T0 }));
     expect((await later.app.inject('/api/current')).json()).toMatchObject({ online: false, age_s: 120, object_c: 24.5 });
     await later.app.close();
+  });
+
+  it('checks requests to change a sensor\'s own settings', () => {
+    expect(devicePatch({ period_ms: 5000, power_save: true, device_name: 'kettle 2' })).toEqual({
+      periodMs: 5000, powerSave: true, name: 'kettle 2',
+    });
+    for (const bad of [
+      {}, { period_ms: 999 }, { period_ms: 300_001 }, { period_ms: 2000.5 }, { period_ms: '2000' },
+      { power_save: 'yes' }, { device_name: '' }, { device_name: ' x' }, { device_name: 'x ' },
+      { device_name: 'fourteen chars' }, { device_name: 'quo"te' },
+    ]) {
+      expect(() => devicePatch(bad), JSON.stringify(bad)).toThrow();
+    }
+  });
+
+  it('changes a sensor\'s own settings only while it can be reached', async () => {
+    const store = new Store(':memory:', 30);
+    const ingest = new Ingest(store, { dedupWindowMs: 60_000, staleAfterMs: 60_000 });
+    const modes = new ModeManager(store, ingest, () => T0);
+    const sent: unknown[] = [];
+    let linked = false;
+    let fail: string | null = null;
+    const app = buildServer({
+      ingest, store, modes, webDir: null, now: () => T0,
+      device: {
+        link: (id) => (linked && id === SENSOR ? 'usb' : null),
+        apply: async (id, patch) => {
+          if (fail) throw new Error(fail);
+          sent.push([id, patch]);
+          ingest.info({ sensorId: id, periodMs: patch.periodMs, powerSave: patch.powerSave }, T0);
+        },
+      },
+    });
+    close = () => app.close();
+    ingest.reading(reading({ time: T0 }));
+    const put = (payload: object) => app.inject({
+      method: 'PUT', url: `/api/sensors/${encodeURIComponent(SENSOR)}/device`,
+      headers: { 'content-type': 'application/json' }, payload,
+    });
+
+    expect((await app.inject('/api/sensors')).json()[0]).toMatchObject({ settable: null, power_save: null });
+    const unplugged = await put({ period_ms: 5000 });
+    expect(unplugged.statusCode).toBe(409);
+    expect(unplugged.json().error).toMatch(/USB/);
+
+    linked = true;
+    expect((await app.inject('/api/sensors')).json()[0].settable).toBe('usb');
+    expect((await put({ period_ms: 500 })).statusCode).toBe(400);
+    const ok = await put({ period_ms: 5000, power_save: true });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toMatchObject({ period_ms: 5000, power_save: true, settable: 'usb' });
+    expect(sent).toEqual([[SENSOR, { periodMs: 5000, powerSave: true }]]);
+
+    fail = 'power must be normal or save';
+    const refused = await put({ power_save: false });
+    expect(refused.statusCode).toBe(502);
+    expect(refused.json().error).toBe('power must be normal or save');
+    expect((await app.inject({ method: 'PUT', url: '/api/sensors/00:00:00:00:00:00/device', headers: { 'content-type': 'application/json' }, payload: { period_ms: 5000 } })).statusCode).toBe(404);
   });
 
   it('asks which sensor when there are several', async () => {

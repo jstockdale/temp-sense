@@ -45,13 +45,36 @@ export async function setSound(on: boolean): Promise<boolean> {
   return context.state === 'running';
 }
 
-/** Three rising notes. Silent if sound is off. */
-export function chime(): void {
+/** Three rising notes, `times` times over. Silent if sound is off. */
+export function chime(times = 1): void {
+  if (!soundOn() || !context) return;
+  for (let i = 0; i < times; i++) {
+    const at = context.currentTime + i * 1.1;
+    beep(at, 660, 0.18);
+    beep(at + 0.25, 880, 0.18);
+    beep(at + 0.5, 1100, 0.3);
+  }
+}
+
+/** Two level notes: the kettle is boiling. Silent if sound is off. */
+export function boilChime(): void {
   if (!soundOn() || !context) return;
   const now = context.currentTime;
-  beep(now, 660, 0.18);
-  beep(now + 0.25, 880, 0.18);
-  beep(now + 0.5, 1100, 0.3);
+  beep(now, 880, 0.22);
+  beep(now + 0.32, 880, 0.3);
+}
+
+/**
+ * How the "press now" chime repeats, `sinceMs` after the brew timer ran out:
+ * every 10 s for the first minute (it is ready, enjoy), then twice over every
+ * 6 s until five minutes (someone has forgotten it), then twice every 30 s
+ * until the hub closes the cycle by itself at ten minutes.
+ */
+export function pressCadence(sinceMs: number): { everyMs: number; times: number } | null {
+  if (sinceMs < 0 || sinceMs >= 10 * 60_000) return null;
+  if (sinceMs < 60_000) return { everyMs: 10_000, times: 1 };
+  if (sinceMs < 5 * 60_000) return { everyMs: 6_000, times: 2 };
+  return { everyMs: 30_000, times: 2 };
 }
 
 // After a reload the choice is remembered, but the browser wants a tap first.

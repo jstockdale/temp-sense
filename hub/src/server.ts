@@ -9,12 +9,14 @@ import type { Ingest, SensorState } from './ingest.js';
 import type { CoffeeCycle, CoffeeView } from './modes/coffee.js';
 import { MODES, type ModeManager, type SettingsPatch } from './modes/manager.js';
 import type { SensorSettings, Store } from './store.js';
-import type { Reading } from './types.js';
+import type { DeviceControl, DeviceLink, DeviceSettingsPatch, Reading } from './types.js';
 
 export interface ServerDeps {
   ingest: Ingest;
   store: Store;
   modes: ModeManager;
+  /** How settings kept on the sensors themselves are changed; absent if the hub has no way. */
+  device?: DeviceControl | null;
   webDir: string | null;
   now?: () => number;
 }
@@ -54,6 +56,9 @@ export function readingJson(reading: Reading): Record<string, unknown> {
 function cycleJson(cycle: CoffeeCycle): Record<string, unknown> {
   return {
     heating_at_ms: cycle.heatingAt,
+    // True when the sensor came on after the burner was lit and the lit time is worked out, not seen.
+    heating_estimated: cycle.heatingEstimated,
+    pressed_at_ms: cycle.pressedAt,
     boil_at_ms: cycle.boilAt,
     burner_off_at_ms: cycle.burnerOffAt,
     pour_at_ms: cycle.pourAt,
@@ -72,6 +77,8 @@ export function modeJson(view: CoffeeView | null): Record<string, unknown> | nul
     since_ms: view.since,
     boil_eta_ms: view.boilEta === null ? null : Math.round(view.boilEta),
     progress: view.progress === null ? null : round(view.progress, 3),
+    // True while heating once the reading is well past this kettle's usual boil level and still climbing.
+    level_passed: view.levelPassed,
     confirmed: view.confirmed,
     kettle_away: view.kettleAway,
     steep_seconds: view.steepSeconds,
@@ -84,6 +91,37 @@ export function modeJson(view: CoffeeView | null): Record<string, unknown> | nul
 export interface SensorExtras {
   settings: SensorSettings;
   mode: CoffeeView | null;
+  /** How the hub can change this sensor's own settings right now, if it can. */
+  link?: DeviceLink | null;
+}
+
+/**
+ * Checks a request to change a sensor's own settings. The sensor checks again;
+ * this is so a mistake gets a clear answer without a round trip. Throws an
+ * Error whose message can be shown to a person.
+ */
+export function devicePatch(body: Record<string, unknown>): DeviceSettingsPatch {
+  const patch: DeviceSettingsPatch = {};
+  if ('period_ms' in body) {
+    const ms = body.period_ms;
+    if (typeof ms !== 'number' || !Number.isInteger(ms) || ms < 1000 || ms > 300_000) {
+      throw new Error('the reading interval must be from 1 second to 5 minutes');
+    }
+    patch.periodMs = ms;
+  }
+  if ('power_save' in body) {
+    if (typeof body.power_save !== 'boolean') throw new Error('power_save must be true or false');
+    patch.powerSave = body.power_save;
+  }
+  if ('device_name' in body) {
+    const name = body.device_name;
+    if (typeof name !== 'string' || !/^[A-Za-z0-9._-]([A-Za-z0-9 ._-]{0,11}[A-Za-z0-9._-])?$/.test(name)) {
+      throw new Error('the broadcast name must be 1 to 13 letters, digits, spaces, or - _ . and not start or end with a space');
+    }
+    patch.name = name;
+  }
+  if (Object.keys(patch).length === 0) throw new Error('nothing to change: give period_ms, power_save or device_name');
+  return patch;
 }
 
 export function sensorJson(sensor: SensorState, online: boolean, now: number, extras?: SensorExtras): Record<string, unknown> {
@@ -105,6 +143,24 @@ export function sensorJson(sensor: SensorState, online: boolean, now: number, ex
     fault: sensor.fault ? { error: sensor.fault.error, time: new Date(sensor.fault.time).toISOString() } : null,
     firmware: sensor.firmware,
     period_ms: sensor.periodMs,
+    // The time between readings as the hub has seen it, for sensors that have not said.
+    observed_ms: sensor.observedMs,
+    power_save: sensor.powerSave,
+    // Why and when the sensor last restarted, when it has said (over USB).
+    reset_reason: sensor.resetReason,
+    booted_at: sensor.bootedAt === null ? null : new Date(sensor.bootedAt).toISOString(),
+    // How complete the last ten minutes are: readings held against readings the sensor took.
+    delivery: sensor.delivery
+      ? {
+          window_s: sensor.delivery.windowS,
+          expected: sensor.delivery.expected,
+          received: sensor.delivery.received,
+          filled: sensor.delivery.filled,
+          percent: round((100 * sensor.delivery.received) / sensor.delivery.expected, 1),
+        }
+      : null,
+    // "usb" or "bluetooth" when the hub can change the sensor's own settings right now, else null.
+    settable: extras?.link ?? null,
     emissivity: sensor.emissivity,
     first_seen: new Date(sensor.firstSeen).toISOString(),
     // The hub's clock when this was written, so a page can count down
@@ -132,7 +188,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   const full = (sensor: SensorState, at: number): Record<string, unknown> =>
-    sensorJson(sensor, ingest.isOnline(sensor, at), at, { settings: modes.settings(sensor.id), mode: modes.view(sensor.id, at) });
+    sensorJson(sensor, ingest.isOnline(sensor, at), at, {
+      settings: modes.settings(sensor.id),
+      mode: modes.view(sensor.id, at),
+      link: deps.device?.link(sensor.id) ?? null,
+    });
 
   /** The sensor a request means: the one named, or the only one there is. */
   function pickSensor(query: Query, reply: FastifyReply): SensorState | null {
@@ -243,14 +303,37 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     return full(ingest.sensor(id)!, now());
   });
 
+  // Settings kept on the sensor itself: how often it reads, power saving, the
+  // name it broadcasts. Only possible while the hub has a way to reach it.
+  app.put('/api/sensors/:id/device', async (request, reply) => {
+    if (!jsonOnly(request, reply)) return reply;
+    const id = (request.params as { id: string }).id.toUpperCase();
+    if (!ingest.sensor(id)) return reply.code(404).send({ error: `no sensor with id ${id}` });
+    let patch: DeviceSettingsPatch;
+    try {
+      patch = devicePatch((request.body ?? {}) as Record<string, unknown>);
+    } catch (error) {
+      return reply.code(400).send({ error: (error as Error).message });
+    }
+    if (!deps.device?.link(id)) {
+      return reply.code(409).send({ error: "plug the sensor into the hub's USB port to change its own settings" });
+    }
+    try {
+      await deps.device.apply(id, patch);
+    } catch (error) {
+      return reply.code(502).send({ error: (error as Error).message });
+    }
+    return full(ingest.sensor(id)!, now());
+  });
+
   app.post('/api/sensors/:id/command', async (request, reply) => {
     if (!jsonOnly(request, reply)) return reply;
     const id = (request.params as { id: string }).id.toUpperCase();
     const sensor = ingest.sensor(id);
     if (!sensor) return reply.code(404).send({ error: `no sensor with id ${id}` });
     const action = (request.body as { action?: unknown } | undefined)?.action;
-    if (action !== 'pour' && action !== 'done' && action !== 'reset') {
-      return reply.code(400).send({ error: 'action must be "pour", "done" or "reset"' });
+    if (action !== 'pour' && action !== 'pressed' && action !== 'done' && action !== 'reset') {
+      return reply.code(400).send({ error: 'action must be "pour", "pressed", "done" or "reset"' });
     }
     if (!modes.command(id, action)) return reply.code(409).send({ error: 'this sensor has no mode switched on' });
     return full(sensor, now());
@@ -403,6 +486,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       live.map((sensor) => [sensor, sensor.latest!.ambientC]));
     gauge('temp_sense_last_reading_timestamp_seconds', 'When the newest reading arrived.',
       sensors.filter((sensor) => sensor.latest).map((sensor) => [sensor, Math.floor(sensor.latest!.time / 1000)]));
+    const measured = sensors.filter((sensor) => sensor.delivery);
+    gauge('temp_sense_delivery_ratio', 'Share of the readings taken in the last ten minutes that the hub has, 0 to 1.',
+      measured.map((sensor) => [sensor, round(sensor.delivery!.received / sensor.delivery!.expected, 4)]));
+    gauge('temp_sense_delivery_filled_ratio', 'Share of those readings that were recovered from a later broadcast, 0 to 1.',
+      measured.map((sensor) => [sensor, round(sensor.delivery!.filled / sensor.delivery!.received, 4)]));
     return reply.header('content-type', 'text/plain; version=0.0.4; charset=utf-8').send(out.join('\n') + '\n');
   });
 

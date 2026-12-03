@@ -113,7 +113,7 @@
                   <th scope="col" class="num">To the boil</th>
                   <th scope="col" class="num">Boiling</th>
                   <th scope="col" class="num">Off to pour</th>
-                  <th scope="col" class="num">Steep</th>
+                  <th scope="col" class="num">Brew</th>
                   <th scope="col" class="num">Lit to press</th>
                 </tr>
               </thead>
@@ -170,7 +170,7 @@
         <form method="dialog" id="settings-form">
           <h2 id="settings-title">Sensor settings</h2>
           <label class="field">
-            <span>Name</span>
+            <span>Name on this page</span>
             <input id="field-name" type="text" maxlength="80" autocomplete="off" />
           </label>
           <label class="field">
@@ -182,9 +182,25 @@
             <input id="field-watching" type="text" maxlength="80" autocomplete="off" placeholder="Gas kettle" />
           </label>
           <label class="field" id="field-steep-row">
-            <span>Steep time (minutes:seconds)</span>
+            <span>Brew time (minutes:seconds)</span>
             <input id="field-steep" type="text" inputmode="numeric" autocomplete="off" placeholder="3:30" />
           </label>
+          <fieldset class="device-fields">
+            <legend>Kept on the sensor</legend>
+            <p class="form-hint" id="device-hint"></p>
+            <label class="field">
+              <span>Reading interval (seconds)</span>
+              <input id="field-interval" type="number" min="1" max="300" step="0.5" inputmode="decimal" />
+            </label>
+            <label class="check">
+              <input id="field-power" type="checkbox" />
+              <span>Power saving: sleep the infrared sensor between readings</span>
+            </label>
+            <label class="field">
+              <span>Name it broadcasts (what Home Assistant sees)</span>
+              <input id="field-device-name" type="text" maxlength="13" autocomplete="off" />
+            </label>
+          </fieldset>
           <p class="form-error" id="settings-error" role="alert" hidden></p>
           <div class="form-actions">
             <button type="button" class="button" id="settings-cancel">Cancel</button>

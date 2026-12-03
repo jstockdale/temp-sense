@@ -34,8 +34,9 @@ function load(file: string): Sample[] {
     .split('\n')
     .slice(1)
     .map((line) => {
-      const [time, value] = line.split(',').map(Number);
-      return { time: time!, value: value! };
+      // Newer recordings have a third column: the sensor's own temperature.
+      const [time, value, ambient] = line.split(',').map(Number);
+      return ambient === undefined ? { time: time!, value: value! } : { time: time!, value: value!, ambient };
     });
 }
 
@@ -366,8 +367,10 @@ describe('coffee mode on made-up curves', () => {
     expect(mode.view(poured + 215 * SECOND).state).toBe('press');
 
     const done = mode.command(poured + 220 * SECOND, 'done');
-    expect(done.map((e) => e.type)).toEqual(['pressed', 'cycle']);
-    expect(done[1]!.detail).toMatchObject({ how: 'done', pour_at: poured, pour_manual: true, press_at: poured + 210 * SECOND });
+    expect(done.map((e) => e.type)).toEqual(['dismissed', 'cycle']);
+    expect(done[1]!.detail).toMatchObject({
+      how: 'done', pour_at: poured, pour_manual: true, press_at: poured + 210 * SECOND, pressed_at: null,
+    });
     const after = mode.view(poured + 221 * SECOND);
     expect(after.state).toBe('idle');
     expect(after.lastCycle).toMatchObject({ pourAt: poured, endedAt: poured + 220 * SECOND });
@@ -572,5 +575,137 @@ describe('modes in the hub', () => {
     modes.update(SENSOR, { mode: null, location: '' });
     expect(modes.view(SENSOR)).toBeNull();
     expect(modes.settings(SENSOR)).toMatchObject({ mode: null, location: null });
+  });
+});
+
+// The next morning (2026-12-03, 17:54 UTC). The sensor had been taken down
+// the evening before for a firmware update and put back, and it was switched
+// on with the burner already lit, so the start of the climb is missing. The
+// same kettle now read 58 degC at the boil instead of 45. Said in the chat:
+// "boiling right now" at about 18:01:00, and that the page had been saying
+// "any moment" for minutes; the pour finished about 5 s after the timer began.
+const third: Sample[] = load('fixtures/kettle-gas-3.csv');
+
+// A seasoned cast-iron frying pan on the same burner, the afternoon before:
+// 23 to 77 degC in two minutes, burner turned down, pan lifted off.
+const pan: Sample[] = load('fixtures/pan-cast-iron-1.csv');
+
+describe('a run after the sensor was moved', () => {
+  it('gives up the estimate once the reading is past the old boil level, and says so', () => {
+    const mode = new CoffeeMode(undefined, { plateauC: 45.05, runs: 2 });
+    const events: ModeEvent[] = [];
+    let estimates = 0;
+    for (const sample of third) {
+      events.push(...mode.push(sample));
+      const view = mode.view(sample.time);
+      if (view.state !== 'heating') continue;
+      if (view.boilEta !== null) estimates++;
+      // The reading crossed 45 at 17:57:42 and 48 at about 17:58:25.
+      if (sample.time < utc('17:57:30')) expect(view.levelPassed).toBe(false);
+      if (sample.time >= utc('17:58:40')) {
+        expect(view.levelPassed).toBe(true);
+        expect(view.boilEta).toBeNull();
+        expect(view.progress).toBeNull();
+      }
+    }
+    expect(estimates).toBeGreaterThan(20); // it did estimate while the old level was still ahead
+    expect(events.map((e) => e.type).slice(0, 4)).toEqual(['heating', 'boil', 'burner_off', 'pour']);
+    // The reading levelled off at 18:00:34; the boil was called out loud at about 18:01:00.
+    expect(timeOf(events, 'boil')).toBeGreaterThan(utc('18:00:20'));
+    expect(timeOf(events, 'boil')).toBeLessThan(utc('18:01:00'));
+    // A full-length climb to a new level replaces the old one outright.
+    const learned = mode.getCalibration();
+    expect(learned.plateauC).toBeGreaterThan(57.5);
+    expect(learned.plateauC).toBeLessThan(58.7);
+    expect(learned.runs).toBe(1);
+  });
+
+  it('estimates the same run well once it knows the new level', () => {
+    const mode = new CoffeeMode(undefined, { plateauC: 58.13, runs: 1 });
+    const boilAt = utc('18:00:38');
+    const errors: number[] = [];
+    for (const sample of third) {
+      mode.push(sample);
+      const view = mode.view(sample.time);
+      if (view.state === 'heating' && sample.time >= utc('17:57:00') && sample.time <= utc('18:00:20')) {
+        expect(view.levelPassed).toBe(false);
+        expect(view.boilEta).not.toBeNull();
+        errors.push((view.boilEta! - boilAt) / SECOND);
+      }
+    }
+    expect(errors.length).toBeGreaterThan(80);
+    expect(Math.max(...errors.map(Math.abs))).toBeLessThan(45);
+  });
+
+  it('learns nothing from a frying pan', () => {
+    const mode = new CoffeeMode(undefined, { plateauC: 45.05, runs: 2 });
+    replay(mode, pan);
+    expect(mode.getCalibration()).toEqual({ plateauC: 45.05, runs: 2 });
+  });
+});
+
+describe('pressing', () => {
+  it('records when the coffee was really pressed', () => {
+    const mode = new CoffeeMode({ steepSeconds: 210 });
+    const poured = utc('12:00:00');
+    mode.command(poured, 'pour');
+    mode.advance(poured + 211 * SECOND);
+    // Pressed 25 s after the timer said to.
+    const pressed = mode.command(poured + 235 * SECOND, 'pressed');
+    expect(pressed.map((e) => e.type)).toEqual(['pressed', 'cycle']);
+    expect(pressed[1]!.detail).toMatchObject({ how: 'pressed', press_at: poured + 210 * SECOND, pressed_at: poured + 235 * SECOND });
+    expect(mode.view(poured + 236 * SECOND).state).toBe('idle');
+    expect(mode.view(poured + 236 * SECOND).lastCycle).toMatchObject({ pressedAt: poured + 235 * SECOND });
+  });
+});
+
+describe('a sensor switched on after the burner was lit', () => {
+  // Cut the start off a run that was seen from the start, and see whether
+  // the lit time comes back. `ambient` is what the sensor's own temperature
+  // was just before each run (24.57 and 24.71 degC, from the stored readings).
+  const cut = (run: Sample[], from: number, ambient: number): Sample[] =>
+    run.filter((sample) => sample.time >= from).map((sample) => ({ ...sample, ambient }));
+
+  it('works the lit time out from the climb it did see', () => {
+    for (const [run, lit, ambient] of [[recording, utc('07:28:27'), 24.57], [second, utc('08:22:44'), 24.71]] as const) {
+      const events = replay(new CoffeeMode(), cut(run, lit + 90 * SECOND, ambient));
+      const heating = events.find((e) => e.type === 'heating')!;
+      expect(heating.detail).toMatchObject({ estimated: true, seen_from: cut(run, lit + 90 * SECOND, ambient)[0]!.time });
+      // Without this it would be put at the first reading or later: 90 s or more late.
+      expect(Math.abs(heating.time - lit)).toBeLessThan(45 * SECOND);
+      expect(events.find((e) => e.type === 'cycle')?.detail.heating_estimated ?? true).toBe(true);
+    }
+  });
+
+  it('does so for the morning run that showed the problem', () => {
+    const mode = new CoffeeMode(undefined, { plateauC: 58.13, runs: 1 });
+    const events = replay(mode, third);
+    const heating = events.find((e) => e.type === 'heating')!;
+    expect(heating.detail.estimated).toBe(true);
+    // The first reading was at 17:53:57, already 6 degC above the sensor's own temperature.
+    expect(heating.time).toBeGreaterThan(utc('17:53:00'));
+    expect(heating.time).toBeLessThanOrEqual(utc('17:53:57'));
+    expect(timeOf(events, 'boil')).toBeGreaterThan(utc('18:00:20'));
+  });
+
+  it('leaves a run seen from the start alone', () => {
+    // The whole of the first run, now with the sensor's temperature alongside.
+    const events = replay(new CoffeeMode(), recording.map((sample) => ({ ...sample, ambient: 24.57 })));
+    const heating = events.find((e) => e.type === 'heating')!;
+    expect(heating.detail.estimated).toBeUndefined();
+    expect(Math.abs(heating.time - utc('07:28:27'))).toBeLessThan(15 * SECOND);
+  });
+
+  it('does not mistake a stove still warm from earlier for a lit burner', () => {
+    // Switched on reading 1.3 degC above its own temperature (a warm grate),
+    // and the burner is lit two minutes later.
+    const mode = new CoffeeMode();
+    const start = utc('12:00:00');
+    const samples: Sample[] = [];
+    for (let t = 0; t < 120; t += 2) samples.push({ time: start + t * SECOND, value: 24.3, ambient: 23 });
+    for (let t = 0; t < 400; t += 2) samples.push({ time: start + (120 + t) * SECOND, value: 26.3 + 0.04 * t, ambient: 23 + t / 400 });
+    const heating = replay(mode, samples).find((e) => e.type === 'heating')!;
+    expect(heating.detail.estimated).toBeUndefined();
+    expect(Math.abs(heating.time - (start + 120 * SECOND))).toBeLessThan(15 * SECOND);
   });
 });

@@ -6,7 +6,7 @@ import type { ModeJson, SensorJson } from './api.js';
 import { formatClock, formatRough, formatSpan, formatTimeOfDay } from './units.js';
 
 export type Variant = 'page' | 'card' | 'focus';
-export type Action = 'pour' | 'done' | 'reset' | 'sound';
+export type Action = 'pour' | 'pressed' | 'done' | 'reset' | 'sound';
 
 export interface PanelHost {
   act(sensorId: string, action: Action): void;
@@ -33,13 +33,13 @@ interface Content {
   buttons: Button[];
 }
 
-const STEPS = ['Heat', 'Boil', 'Pour', 'Steep', 'Press'];
+const STEPS = ['Heat', 'Boil', 'Pour', 'Brew', 'Press'];
 
 /** Works out what the panel should say. `now` is the hub's clock. */
 export function describe(sensor: SensorJson, mode: ModeJson, now: number): Content {
   const cycle = mode.cycle;
   const since = (at: number | null): number => (at === null ? 0 : Math.max(0, now - at));
-  const startTimer: Button = { action: 'pour', label: 'Start steep timer' };
+  const startTimer: Button = { action: 'pour', label: 'Start brew timer' };
   const base = { meter: null, note: null as Content['note'], figure: null, figureLabel: null };
   let content: Content;
 
@@ -55,7 +55,9 @@ export function describe(sensor: SensorJson, mode: ModeJson, now: number): Conte
     }
     case 'heating': {
       const lit = cycle.heating_at_ms ?? mode.since_ms;
-      const elapsed = `Burner lit ${formatTimeOfDay(lit)} · ${formatSpan(since(lit))} so far`;
+      // "about": the sensor came on after the burner, and the lit time is worked out from the climb.
+      const litText = `Burner lit ${cycle.heating_estimated ? 'about ' : ''}${formatTimeOfDay(lit)}`;
+      const elapsed = `${litText} · ${formatSpan(since(lit))} so far`;
       if (mode.boil_eta_ms !== null) {
         content = {
           ...base,
@@ -74,9 +76,17 @@ export function describe(sensor: SensorJson, mode: ModeJson, now: number): Conte
           headline: 'Heating',
           figure: formatClock(since(lit) / 1000),
           figureLabel: 'so far',
-          detail: `Burner lit ${formatTimeOfDay(lit)}`,
+          detail: litText,
           note: !mode.confirmed
             ? { kind: 'info', text: 'Just started. Still checking that this is the burner and not someone at the stove.' }
+            : mode.level_passed
+              ? {
+                  kind: 'info',
+                  text:
+                    'Already reading hotter than this kettle has boiled at before, and still climbing. ' +
+                    'The sensor or the kettle has probably been moved, so there is no estimate this time. ' +
+                    'Watching for the reading to level off.',
+                }
             : mode.plateau_c === null
               ? { kind: 'info', text: 'Learning where this kettle boils. Time-to-boil estimates start with the next boil.' }
               : null,
@@ -106,7 +116,7 @@ export function describe(sensor: SensorJson, mode: ModeJson, now: number): Conte
         headline: 'Off the heat',
         figure: formatClock(since(cycle.burner_off_at_ms ?? mode.since_ms) / 1000),
         figureLabel: 'since the burner went off',
-        detail: 'Pour when ready. The steep timer starts when the kettle is lifted.',
+        detail: 'Pour when ready. The brew timer starts when the kettle is lifted.',
         buttons: [{ ...startTimer, label: 'Poured: start timer' }, { action: 'reset', label: 'Cancel' }],
       };
       break;
@@ -115,7 +125,7 @@ export function describe(sensor: SensorJson, mode: ModeJson, now: number): Conte
       content = {
         ...base,
         step: 3,
-        headline: 'Steeping',
+        headline: 'Brewing',
         figure: formatClock((press - now) / 1000),
         figureLabel: 'until press',
         detail:
@@ -132,8 +142,12 @@ export function describe(sensor: SensorJson, mode: ModeJson, now: number): Conte
         headline: 'Press now',
         figure: `+${formatClock(since(cycle.press_at_ms) / 1000)}`,
         figureLabel: `past ${formatClock(mode.steep_seconds)}`,
-        detail: `Poured ${formatTimeOfDay(cycle.pour_at_ms ?? mode.since_ms)} · steeped ${formatSpan(since(cycle.pour_at_ms))}`,
-        buttons: [{ action: 'done', label: 'Done', primary: true }, { action: 'pour', label: 'Restart timer' }],
+        detail: `Poured ${formatTimeOfDay(cycle.pour_at_ms ?? mode.since_ms)} · brewed ${formatSpan(since(cycle.pour_at_ms))}`,
+        buttons: [
+          { action: 'pressed', label: 'Pressed', primary: true },
+          { action: 'done', label: 'Dismiss' },
+          { action: 'pour', label: 'Restart timer' },
+        ],
       };
       break;
   }

@@ -14,11 +14,15 @@ export interface ReadingJson {
 /** The moments of one kettle-to-press cycle, on the hub's clock. Null where it has not happened. */
 export interface CycleJson {
   heating_at_ms: number | null;
+  /** True when the sensor came on after the burner was lit, so the lit time is worked out, not seen. */
+  heating_estimated: boolean;
   boil_at_ms: number | null;
   burner_off_at_ms: number | null;
   pour_at_ms: number | null;
   pour_manual: boolean;
   press_at_ms: number | null;
+  /** When "Pressed" was tapped. */
+  pressed_at_ms: number | null;
   ended_at_ms: number | null;
 }
 
@@ -30,6 +34,8 @@ export interface ModeJson {
   since_ms: number;
   boil_eta_ms: number | null;
   progress: number | null;
+  /** True once the reading is well past this kettle's usual boil level and still climbing. */
+  level_passed: boolean;
   /** While heating: false until the hub is sure it is the burner. */
   confirmed: boolean;
   kettle_away: boolean;
@@ -79,6 +85,13 @@ export interface SensorJson {
   fault: { error: string; time: string } | null;
   firmware: string | null;
   period_ms: number | null;
+  /** The time between readings as the hub has seen it. */
+  observed_ms: number | null;
+  /** How complete the last ten minutes of readings are, or null before the hub can tell. */
+  delivery: { window_s: number; expected: number; received: number; filled: number; percent: number } | null;
+  power_save: boolean | null;
+  /** How the hub can change the sensor's own settings right now, if it can. */
+  settable: 'usb' | 'bluetooth' | null;
   emissivity: number | null;
   first_seen: string;
 }
@@ -135,6 +148,17 @@ export function saveSettings(sensorId: string, patch: SettingsPatch): Promise<Se
   return sendJson('PUT', `/api/sensors/${encodeURIComponent(sensorId)}/settings`, patch);
 }
 
-export function sendCommand(sensorId: string, action: 'pour' | 'done' | 'reset'): Promise<SensorJson> {
+export function sendCommand(sensorId: string, action: 'pour' | 'pressed' | 'done' | 'reset'): Promise<SensorJson> {
   return sendJson('POST', `/api/sensors/${encodeURIComponent(sensorId)}/command`, { action });
+}
+
+export interface DevicePatch {
+  period_ms?: number;
+  power_save?: boolean;
+  device_name?: string;
+}
+
+/** Changes settings kept on the sensor itself. Only works while the hub can reach it. */
+export function saveDeviceSettings(sensorId: string, patch: DevicePatch): Promise<SensorJson> {
+  return sendJson('PUT', `/api/sensors/${encodeURIComponent(sensorId)}/device`, patch);
 }

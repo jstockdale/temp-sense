@@ -45,7 +45,11 @@ export class MqttBridge {
   /** Sensors whose discovery config has been sent on this connection. */
   private readonly announced = new Set<string>();
   private readonly availability = new Map<string, boolean>();
-  private readonly onReading = (reading: Reading): void => this.publishReading(reading);
+  private readonly onReading = (reading: Reading): void => {
+    // A reading recovered from a later broadcast is already seconds old, and
+    // MQTT carries the present state, so only readings heard in their own time go out.
+    if (!reading.filled) this.publishReading(reading);
+  };
 
   constructor(
     private readonly ingest: Ingest,
