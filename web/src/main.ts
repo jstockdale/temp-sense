@@ -325,10 +325,30 @@ function earliestEnd(sensor: SensorJson): number {
   return Math.min(hubNow(), Date.parse(sensor.first_seen) + RANGE_MS[state.range]! / 2);
 }
 
-/** Moves the chart through time by `deltaMs` (negative is earlier). Reaching the present goes back to live. */
-function moveView(deltaMs: number): void {
+/**
+ * Slides the plot sideways inside its frame while it is dragged; null puts
+ * it back. The frame, and the read-out and dots that sit beside the plot,
+ * stay where they are.
+ */
+function slidePlot(px: number | null): void {
+  const plot = $('chart').querySelector<HTMLElement>('.uplot');
+  if (plot) plot.style.transform = px === null ? '' : `translateX(${px}px)`;
+}
+
+/** How many milliseconds of the chart `px` pixels across the plot are. */
+function pixelsToTime(px: number): number {
+  const width = $('chart').querySelector<HTMLElement>('.u-over')?.clientWidth || $('chart').clientWidth;
+  return (px / Math.max(1, width)) * RANGE_MS[state.range]!;
+}
+
+/**
+ * Moves the chart through time by `deltaMs` (negative is earlier). Reaching
+ * the present goes back to live. Returns false if there was nowhere to go
+ * and nothing is being loaded.
+ */
+function moveView(deltaMs: number): boolean {
   const sensor = shownSensor();
-  if (!sensor) return;
+  if (!sensor) return false;
   const now = hubNow();
   const end = Math.max(earliestEnd(sensor), (state.viewEnd ?? now) + deltaMs);
   // Moving later and landing close to the present means "back to live": a
@@ -336,10 +356,11 @@ function moveView(deltaMs: number): void {
   // it, because time went on in between. Close is a twentieth of the chart.
   const margin = deltaMs > 0 ? RANGE_MS[state.range]! / 20 : 1000;
   const next = end >= now - margin ? null : end;
-  if (next === state.viewEnd && deltaMs !== 0) return;
+  if (next === state.viewEnd && deltaMs !== 0) return false;
   state.viewEnd = next;
   render();
   void loadHistory();
+  return true;
 }
 
 function renderControls(): void {
@@ -469,7 +490,10 @@ function renderCycles(sensor: SensorJson): void {
 
 async function loadHistory(): Promise<void> {
   const sensor = shownSensor();
-  if (!sensor) return;
+  if (!sensor) {
+    slidePlot(null);
+    return;
+  }
   historyRequest?.abort();
   const request = new AbortController();
   historyRequest = request;
@@ -491,9 +515,13 @@ async function loadHistory(): Promise<void> {
     state.events = events;
     state.cycles = month.filter((event) => event.type === 'cycle');
     renderHistory();
+    // A plot left where it was dragged to is let go only now, with the new
+    // stretch drawn under it, so it never jumps back to where it started.
+    slidePlot(null);
     $('chart').dataset.loading = 'false';
   } catch (error) {
     if (request.signal.aborted) return;
+    slidePlot(null);
     console.warn('history failed', error);
   }
   // Keep the chart moving: reload once per bucket, at least every 10 s and at
@@ -654,12 +682,6 @@ $('later').addEventListener('click', () => moveView(RANGE_MS[state.range]! / 2))
 $('live').addEventListener('click', () => moveView(Infinity));
 {
   const host = $('chart');
-  // While dragged, the plot slides inside its frame; the frame, and the
-  // read-out and dots that sit beside the plot, stay where they are.
-  const slide = (px: number | null): void => {
-    const plot = host.querySelector<HTMLElement>('.uplot');
-    if (plot) plot.style.transform = px === null ? '' : `translateX(${px}px)`;
-  };
   // A drag follows whichever way it starts: sideways moves through time; up
   // or down slides a zoomed temperature axis. It is the same for a mouse, a
   // pen and a finger. While everything is fitted there is nothing to slide,
@@ -683,7 +705,7 @@ $('live').addEventListener('click', () => moveView(Infinity));
       }
     }
     if (drag.way === 'time') {
-      slide(dx);
+      slidePlot(dx);
     } else if (drag.way === 'temperature') {
       chart.panY(dy);
       drag.y = event.clientY;
@@ -694,10 +716,12 @@ $('live').addEventListener('click', () => moveView(Infinity));
     const dx = event.clientX - drag.x;
     const way = drag.way;
     drag = null;
-    slide(null);
     delete host.dataset.dragging;
-    // Dragging the chart to the right brings earlier readings into view.
-    if (way === 'time' && event.type === 'pointerup') moveView((-dx / Math.max(1, host.clientWidth)) * RANGE_MS[state.range]!);
+    // Dragging the chart to the right brings earlier readings into view. The
+    // plot stays where it was let go until that stretch has been drawn
+    // (loadHistory puts it back); if there was nowhere to go, it returns now.
+    const loading = way === 'time' && event.type === 'pointerup' && moveView(-pixelsToTime(dx));
+    if (!loading) slidePlot(null);
   };
   host.addEventListener('pointerup', release);
   host.addEventListener('pointercancel', release);
@@ -712,7 +736,7 @@ $('live').addEventListener('click', () => moveView(Infinity));
       pushed += event.deltaX;
       window.clearTimeout(settle);
       settle = window.setTimeout(() => {
-        moveView((pushed / Math.max(1, host.clientWidth)) * RANGE_MS[state.range]!);
+        moveView(pixelsToTime(pushed));
         pushed = 0;
       }, 120);
     },
