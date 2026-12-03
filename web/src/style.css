@@ -882,7 +882,8 @@ dialog form {
 .live-chip[data-live='false'] {
   background: var(--warning);
   border-color: var(--warning);
-  color: var(--ink);
+  /* Always dark on amber: --ink turns light in dark mode. */
+  color: #0b0b0b;
   font-weight: 600;
   cursor: pointer;
 }
@@ -920,6 +921,6 @@ dialog form {
 }
 .yzoom[data-zoomed='true'] #y-fit {
   background: var(--warning);
-  color: var(--ink);
+  color: #0b0b0b;
   font-weight: 600;
 }
