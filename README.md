@@ -158,6 +158,11 @@ To try the page without a sensor, `npm run sim` serves a made-up one on port
 | `TEMP_SENSE_RAW_DAYS` | `30` | individual readings older than this are dropped; per-minute summaries are kept for good |
 | `TEMP_SENSE_STALE_S` | `60` | a sensor silent this long is reported offline |
 
+The same settings can go in a file named `temp-sense.env` beside
+`package.json`, one `NAME=value` per line (see
+[temp-sense.env.example](temp-sense.env.example)). Git ignores that file, so it
+is the place for a broker password. Real environment variables win over it.
+
 Permissions: USB needs your user in the `dialout` group; Bluetooth needs
 access to BlueZ over D-Bus, which a desktop login has (on a headless box, add
 the user to the `bluetooth` group).
@@ -207,18 +212,37 @@ new EventSource('http://hub:8080/api/stream')
 
 ### Home Assistant
 
-Three ways, pick by where Home Assistant sits. None of these has been run
-against a Home Assistant install yet.
+Three ways, pick by where Home Assistant sits. The first was confirmed on a
+real install on 2026-12-02; the other two have not been run against Home
+Assistant yet.
 
 1. **Directly over Bluetooth (no hub involved).** If the Home Assistant
    machine, or an ESPHome Bluetooth proxy, is in radio range, the sensor shows
    up by itself under Settings → Devices & services as a BTHome device named
-   `temp-sense`. It has two temperature entities: the first is the object, the
-   second is ambient. Rename them once.
-2. **MQTT.** Point the hub at the broker Home Assistant uses
-   (`TEMP_SENSE_MQTT_URL`). The hub publishes discovery messages, so "Object
-   temperature", "Ambient temperature" and "Signal strength" appear on their
-   own, and go unavailable when the sensor or the hub stops.
+   `temp-sense` plus the last four digits of its address (`temp-sense 5E42`).
+   It has two entities, both called "Temperature": the first is the object,
+   the second is ambient. Rename them once. To be sure which is which, hold a
+   hand in front of the sensor: the object one jumps, ambient barely moves.
+2. **MQTT, for names that set themselves.** Over Bluetooth the sensor can
+   only say "here are two temperatures": BTHome has no field for a name, and
+   Home Assistant labels both "Temperature". Through MQTT the hub announces
+   them as "Object temperature", "Ambient temperature" and "Signal strength"
+   under one `temp-sense` device, and they go unavailable when the sensor or
+   the hub stops. It needs a broker and the hub running:
+   1. In Home Assistant: Settings → Add-ons → Add-on store → Mosquitto broker
+      → Install → Start. Home Assistant then offers the MQTT integration under
+      Settings → Devices & services; accept it.
+   2. Create a Home Assistant user for the hub to log in as (Settings →
+      People → Users → Add user).
+   3. Put that login in `temp-sense.env` and restart the hub:
+
+      ```
+      TEMP_SENSE_MQTT_URL=mqtt://USER:PASSWORD@HOME_ASSISTANT_ADDRESS:1883
+      ```
+
+   The sensor will then be in Home Assistant twice, once per route. Keep the
+   MQTT one and choose "Ignore" on the BTHome discovery (or delete that
+   device), or keep both.
 3. **Polling the hub.** In `configuration.yaml`:
 
    ```yaml

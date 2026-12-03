@@ -3,6 +3,7 @@
 //
 // Settings are environment variables; see config.ts and the README.
 
+import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from './config.js';
 import { Ingest } from './ingest.js';
@@ -21,6 +22,14 @@ function log(message: string): void {
 }
 
 async function main(): Promise<void> {
+  // Settings can also live in a file, one NAME=value per line, so that a
+  // broker password need not be typed into a command line or a service unit.
+  // Variables already set in the environment win over the file.
+  const envFile = process.env.TEMP_SENSE_ENV_FILE ?? 'temp-sense.env';
+  if (fs.existsSync(envFile)) {
+    process.loadEnvFile(envFile);
+    log(`settings: read ${path.resolve(envFile)}`);
+  }
   const config = loadConfig();
   const store = new Store(path.join(config.dataDir, 'temp-sense.sqlite'), config.rawRetentionDays);
   log(`history: ${path.join(config.dataDir, 'temp-sense.sqlite')}`);

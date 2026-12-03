@@ -4,3 +4,4 @@ data/
 firmware/build/
 *.log
 data-sim/
+temp-sense.env
