@@ -175,6 +175,17 @@ export class HistoryChart {
     this.onZoomChange?.(this.zoomState);
   }
 
+  /**
+   * Shows the stretch of time `ms` later than the one loaded (negative is
+   * earlier) without loading anything, for following a drag: the lines, the
+   * markers and the time labels move, and the temperature axis stays where
+   * it is. Readings not loaded yet are simply blank until they arrive.
+   */
+  slideTime(ms: number): void {
+    if (!this.plot || !this.data) return;
+    this.plot.setScale('x', { min: this.data.from + ms, max: this.data.to + ms });
+  }
+
   /** What the zoom buttons can do right now. */
   get zoomState(): ZoomState {
     const zoom = this.effectiveZoom();
@@ -289,7 +300,12 @@ export class HistoryChart {
         x: { time: true, min: this.data.from, max: this.data.to },
         y: {
           // Room above and below, and never a span so small that sensor noise fills the plot.
-          range: (_plot, min, max) => this.rangeFor(min, max),
+          // From everything loaded, not just what is in view, so that the
+          // axis holds still while the chart is dragged through time.
+          range: () => {
+            const { min, max } = this.yRange();
+            return [min, max];
+          },
         },
       },
       axes: [
@@ -314,8 +330,10 @@ export class HistoryChart {
         // For anything outside that wants to know what the axis shows (and for tests).
         setScale: [
           (plot, key) => {
-            const y = plot.scales.y;
-            if (key === 'y' && y?.min != null && y.max != null) this.host.dataset.yRange = `${y.min.toFixed(2)},${y.max.toFixed(2)}`;
+            const scale = plot.scales[key];
+            if (scale?.min == null || scale.max == null) return;
+            if (key === 'y') this.host.dataset.yRange = `${scale.min.toFixed(2)},${scale.max.toFixed(2)}`;
+            if (key === 'x') this.host.dataset.xRange = `${Math.round(scale.min)},${Math.round(scale.max)}`;
           },
         ],
       },

@@ -900,10 +900,8 @@ dialog form {
 
 /* The chart takes sideways drags itself and leaves up-and-down swipes to
    scroll the page. Once the temperature axis is zoomed, up and down belongs
-   to the chart too: it slides the axis. The plot slides inside its frame
-   while it is dragged sideways. */
+   to the chart too: it slides the axis. */
 .chart {
-  overflow: hidden;
   touch-action: pan-y;
 }
 .chart[data-zoomed='true'] {

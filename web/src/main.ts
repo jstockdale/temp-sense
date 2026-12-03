@@ -325,16 +325,6 @@ function earliestEnd(sensor: SensorJson): number {
   return Math.min(hubNow(), Date.parse(sensor.first_seen) + RANGE_MS[state.range]! / 2);
 }
 
-/**
- * Slides the plot sideways inside its frame while it is dragged; null puts
- * it back. The frame, and the read-out and dots that sit beside the plot,
- * stay where they are.
- */
-function slidePlot(px: number | null): void {
-  const plot = $('chart').querySelector<HTMLElement>('.uplot');
-  if (plot) plot.style.transform = px === null ? '' : `translateX(${px}px)`;
-}
-
 /** How many milliseconds of the chart `px` pixels across the plot are. */
 function pixelsToTime(px: number): number {
   const width = $('chart').querySelector<HTMLElement>('.u-over')?.clientWidth || $('chart').clientWidth;
@@ -490,10 +480,7 @@ function renderCycles(sensor: SensorJson): void {
 
 async function loadHistory(): Promise<void> {
   const sensor = shownSensor();
-  if (!sensor) {
-    slidePlot(null);
-    return;
-  }
+  if (!sensor) return;
   historyRequest?.abort();
   const request = new AbortController();
   historyRequest = request;
@@ -515,13 +502,11 @@ async function loadHistory(): Promise<void> {
     state.events = events;
     state.cycles = month.filter((event) => event.type === 'cycle');
     renderHistory();
-    // A plot left where it was dragged to is let go only now, with the new
-    // stretch drawn under it, so it never jumps back to where it started.
-    slidePlot(null);
     $('chart').dataset.loading = 'false';
   } catch (error) {
     if (request.signal.aborted) return;
-    slidePlot(null);
+    // A chart left where it was dragged to goes back to what it has.
+    chart.slideTime(0);
     console.warn('history failed', error);
   }
   // Keep the chart moving: reload once per bucket, at least every 10 s and at
@@ -705,7 +690,10 @@ $('live').addEventListener('click', () => moveView(Infinity));
       }
     }
     if (drag.way === 'time') {
-      slidePlot(dx);
+      // Dragging to the right brings earlier readings into view. The chart
+      // is redrawn at the shifted time as it is pulled, so the readings and
+      // their time labels move and the temperature axis stays put.
+      chart.slideTime(-pixelsToTime(dx));
     } else if (drag.way === 'temperature') {
       chart.panY(dy);
       drag.y = event.clientY;
@@ -717,11 +705,10 @@ $('live').addEventListener('click', () => moveView(Infinity));
     const way = drag.way;
     drag = null;
     delete host.dataset.dragging;
-    // Dragging the chart to the right brings earlier readings into view. The
-    // plot stays where it was let go until that stretch has been drawn
-    // (loadHistory puts it back); if there was nowhere to go, it returns now.
+    // The chart stays where it was let go while that stretch is loaded and
+    // drawn in its place; if there was nowhere to go, it returns now.
     const loading = way === 'time' && event.type === 'pointerup' && moveView(-pixelsToTime(dx));
-    if (!loading) slidePlot(null);
+    if (!loading && way === 'time') chart.slideTime(0);
   };
   host.addEventListener('pointerup', release);
   host.addEventListener('pointercancel', release);
