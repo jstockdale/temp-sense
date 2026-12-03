@@ -862,6 +862,7 @@ dialog form {
   min-width: 7.5em;
   min-height: 36px;
   padding: 6px 14px;
+  /* The page's ordinary weight in both states: one chip, two colours. */
   font: inherit;
   text-align: center;
   border: 1px solid var(--border);
@@ -884,7 +885,6 @@ dialog form {
   border-color: var(--warning);
   /* Always dark on amber: --ink turns light in dark mode. */
   color: #0b0b0b;
-  font-weight: 600;
   cursor: pointer;
 }
 .live-chip[data-live='false']::before {
