@@ -131,10 +131,10 @@ const K = {
   offDrop: 1.2,
   /** A jump of this much either way is the kettle leaving or returning (run: 9 to 12 degC). */
   liftStep: 4,
-  /** The kettle is back when the reading is within this of where it was before the lift. */
-  backWithin: 3,
   /** An estimate of the boil time is not shown before the climb has lasted this long. */
   etaAfterMs: 90 * SECOND,
+  /** The estimate uses the slope of this much of the most recent climb. */
+  etaWindowMs: 2 * MINUTE,
   /** A boil only counts towards a learned plateau if it is within this of the last one. */
   plateauTolerance: 3,
   /** After "press now", the cycle closes by itself after this long. */
@@ -185,8 +185,11 @@ export class CoffeeMode {
   private baseC = 0;
   /** Heating: whether it has been confirmed as a burner, and "burner lit" recorded. */
   private heatingConfirmed = false;
-  /** Heating that began while resting: where to go back to if it turns out not to be a burner. */
-  private resume: { since: number; cycle: CoffeeCycle } | null = null;
+  /**
+   * Heating that began while resting or waiting to be pressed: where to go
+   * back to if it turns out not to be a burner.
+   */
+  private resume: { state: 'resting' | 'press'; since: number; cycle: CoffeeCycle } | null = null;
   private boilEta: number | null = null;
   /** Boiling: readings taken on the plateau. */
   private plateau: number[] = [];
@@ -249,8 +252,12 @@ export class CoffeeMode {
         if (!this.watchForLift(sample, events, true)) this.watchForHeating(sample, events);
         break;
       case 'steeping':
-      case 'press':
         this.watchForLift(sample, events, false);
+        break;
+      case 'press':
+        // The kettle may be going on again for the next round before anyone
+        // has said "done" to this one.
+        if (!this.watchForLift(sample, events, false)) this.watchForHeating(sample, events);
         break;
     }
     return events;
@@ -335,6 +342,13 @@ export class CoffeeMode {
   }
 
   private finish(time: number, how: string, events: ModeEvent[]): void {
+    this.closeCycle(time, how, events);
+    this.cycle = emptyCycle();
+    this.enter('idle', time);
+  }
+
+  /** Records the current cycle as finished and remembers it as the last one. */
+  private closeCycle(time: number, how: string, events: ModeEvent[]): void {
     this.cycle.endedAt = time;
     this.cycle.pressAt = this.pressAt();
     events.push({
@@ -352,8 +366,6 @@ export class CoffeeMode {
       },
     });
     this.lastCycle = this.cycle;
-    this.cycle = emptyCycle();
-    this.enter('idle', time);
   }
 
   private lastWindow(ms: number, now: number): Sample[] {
@@ -370,10 +382,14 @@ export class CoffeeMode {
 
   /** Idle or resting: is a burner being lit under the kettle? */
   private watchForHeating(sample: Sample, events: ModeEvent[]): void {
-    this.noteHome(sample.value);
+    if (this.state !== 'press') this.noteHome(sample.value);
     // The low point of the last three minutes, taking three readings at a
-    // time so one noisy reading cannot set it.
-    const recent = this.lastWindow(3 * MINUTE, sample.time);
+    // time so one noisy reading cannot set it. Only readings from the present
+    // state count: straight after the burner goes off, the last three minutes
+    // still hold the climb to the boil, and that climb must not be found a
+    // second time.
+    const from = Math.max(sample.time - 3 * MINUTE, this.since);
+    const recent = this.samples.filter((s) => s.time > from);
     if (recent.length < 6) return;
     let low = Infinity;
     for (let i = 2; i < recent.length; i++) {
@@ -383,15 +399,18 @@ export class CoffeeMode {
 
     // The newest unbroken run of raised readings. Its first reading is where
     // the jump is, so the slope is taken over the ones after it.
-    let first = this.samples.length - 1;
-    while (first > 0 && this.samples[first - 1]!.value - low >= K.liftedBy) first--;
-    const raised = this.samples.slice(first);
+    let first = recent.length - 1;
+    while (first > 0 && recent[first - 1]!.value - low >= K.liftedBy) first--;
+    const raised = recent.slice(first);
     const start = raised[0]!.time;
     if (sample.time - start < K.quickMs) return;
     const climb = fitLine(raised.slice(1));
     if (!climb || climb.slope * MINUTE < K.quickSlope) return;
 
-    this.resume = this.state === 'resting' ? { since: this.since, cycle: { ...this.cycle } } : null;
+    this.resume =
+      this.state === 'resting' || this.state === 'press'
+        ? { state: this.state, since: this.since, cycle: { ...this.cycle } }
+        : null;
     this.cycle = emptyCycle();
     this.cycle.heatingAt = start;
     this.baseC = low;
@@ -411,9 +430,10 @@ export class CoffeeMode {
       const cancel = (): void => {
         // Something warm came into view; it was not the burner.
         const resume = this.resume;
+        this.resume = null;
         this.cycle = resume ? resume.cycle : emptyCycle();
         if (resume) {
-          this.enter('resting', resume.since);
+          this.enter(resume.state, resume.since);
           this.home = [sample.value];
         } else {
           this.enter('idle', sample.time);
@@ -429,16 +449,28 @@ export class CoffeeMode {
         const stillClimbing = this.slopePerMinute(90 * SECOND, sample.time);
         if (rise < K.confirmRise || stillClimbing === null || stillClimbing < K.confirmSlope) return cancel();
         this.heatingConfirmed = true;
+        if (this.resume?.state === 'press') {
+          // The round that was waiting to be pressed is over: close it.
+          const next = this.cycle;
+          this.cycle = this.resume.cycle;
+          this.closeCycle(start, 'next_started', events);
+          this.cycle = next;
+        }
+        this.resume = null;
         events.push({ time: start, type: 'heating', manual: false, detail: { from_c: round(this.baseC) } });
       }
     }
 
     // The climb, leaving out the first seconds where the flame's own jump is.
     const climb = fitLine(this.samples.filter((s) => s.time >= start + 15 * SECOND));
+    // For the estimate only the last two minutes count. The second recorded
+    // run started slowly and sped up (1.8 then 2.8 degC a minute); a line
+    // through the whole climb ran a minute behind it.
+    const lately = fitLine(this.samples.filter((s) => s.time >= Math.max(start + 15 * SECOND, sample.time - K.etaWindowMs)));
     const plateau = this.calibration.plateauC;
     this.boilEta = null;
-    if (climb && plateau !== null && elapsed >= K.etaAfterMs && climb.slope * MINUTE > 0.3) {
-      this.boilEta = sample.time + (plateau - climb.at(sample.time)) / climb.slope;
+    if (lately && plateau !== null && elapsed >= K.etaAfterMs && lately.slope * MINUTE > 0.3) {
+      this.boilEta = sample.time + (plateau - lately.at(sample.time)) / lately.slope;
     }
 
     if (!this.heatingConfirmed || elapsed < K.boilMinMs || rise < K.boilMinRise || !climb) return;
@@ -500,6 +532,7 @@ export class CoffeeMode {
       this.cycle.burnerOffAt = this.offCandidate;
       events.push({ time: this.offCandidate, type: 'burner_off', manual: false, detail: { boiled: true } });
       this.enter('resting', this.cycle.burnerOffAt);
+      // The kettle's level is now the lower one; a lift is measured from it.
       this.home = [sample.value];
       return;
     }
@@ -514,9 +547,12 @@ export class CoffeeMode {
    */
   private watchForLift(sample: Sample, events: ModeEvent[], firstLiftIsPour: boolean): boolean {
     if (this.away) {
-      const awayLevel = median(this.away.values);
-      const back =
-        Math.abs(sample.value - this.away.homeLevel) < K.backWithin || Math.abs(sample.value - awayLevel) >= K.liftStep;
+      // Back when the reading is nearer to where the kettle was than to what
+      // was seen when it left. (The uncovered grate cools fast: 77, 68, 66,
+      // 64 degC in the second run. That fall is not the kettle returning.)
+      const jump = this.away.values[0]! - this.away.homeLevel;
+      const halfway = this.away.homeLevel + jump / 2;
+      const back = jump > 0 ? sample.value < halfway : sample.value > halfway;
       if (!back) {
         this.away.values.push(sample.value);
         return true;
@@ -526,7 +562,7 @@ export class CoffeeMode {
       events.push({ time: sample.time, type: 'kettle_back', manual: false, detail: {} });
       return false;
     }
-    if (this.home.length < 2) {
+    if (this.home.length === 0) {
       if (!firstLiftIsPour) this.noteHome(sample.value);
       return false;
     }

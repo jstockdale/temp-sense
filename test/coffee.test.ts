@@ -41,6 +41,13 @@ function load(file: string): Sample[] {
 
 const recording: Sample[] = load('fixtures/kettle-gas-1.csv');
 
+// A second run of the same kettle 45 minutes later, with less ground truth:
+// "lit" was sent at 08:23:00 (the reading had jumped at 08:22:44), and one
+// message after the pour said the page still showed a minute to go when the
+// water boiled. The kettle was lifted between the readings at 08:29:39 and
+// 08:29:44. This run found three faults in the first version of the mode.
+const second: Sample[] = load('fixtures/kettle-gas-2.csv');
+
 // 33 minutes before that run, recorded while the sensor sat on a desk being
 // tested: a hand held in front of it several times (up to 36 degC), a wire
 // pulled out and put back, then carried to the kitchen and taped up.
@@ -165,6 +172,62 @@ describe('coffee mode on the recorded gas-kettle run', () => {
     }
     expect(halfway).toBeGreaterThan(0.45);
     expect(halfway).toBeLessThan(0.65);
+  });
+});
+
+describe('coffee mode on the second recorded run', () => {
+  const events = (): ModeEvent[] => replay(new CoffeeMode(undefined, { plateauC: 45.61, runs: 1 }), second);
+
+  it('finds one cycle, in order', () => {
+    expect(events().map((e) => e.type)).toEqual(['heating', 'boil', 'burner_off', 'pour', 'kettle_back', 'press_due']);
+  });
+
+  it('does not find the climb a second time once the burner is off', () => {
+    // The first version looked back three minutes for a low point; just
+    // after burner-off that window still held the climb, so it "lit" again.
+    const found = events();
+    expect(found.filter((e) => e.type === 'heating')).toHaveLength(1);
+    expect(timeOf(found, 'heating')).toBe(utc('08:22:44') + (second.find((s) => s.time >= utc('08:22:44'))!.time - utc('08:22:44')));
+  });
+
+  it('times the pour from the lift, even though it came two readings after burner-off', () => {
+    const pour = timeOf(events(), 'pour');
+    expect(pour).toBeGreaterThan(utc('08:29:39'));
+    expect(pour).toBeLessThan(utc('08:29:45'));
+  });
+
+  it('keeps the kettle away while the uncovered grate cools, and back when it returns', () => {
+    const found = events();
+    const back = timeOf(found, 'kettle_back');
+    expect(back).toBeGreaterThan(utc('08:30:04'));
+    expect(back).toBeLessThan(utc('08:30:08'));
+    expect(found.some((e) => e.type === 'kettle_lifted')).toBe(false);
+  });
+
+  it('shows heating within 30 s of the reading jumping', () => {
+    const mode = new CoffeeMode();
+    const shown = second.find((sample) => (mode.push(sample), mode.view(sample.time).state === 'heating'))!;
+    expect(shown.time - utc('08:22:44')).toBeLessThanOrEqual(30 * SECOND);
+  });
+
+  it('estimates the boil within a minute, from the boil point learned on the first run', () => {
+    // The first run boiled at 45.6 on the sensor and this one at 44.2, so
+    // the estimate runs late by the time it takes to climb that difference.
+    const mode = new CoffeeMode(undefined, { plateauC: 45.61, runs: 1 });
+    const boilAt = utc('08:29:03');
+    const errors: number[] = [];
+    for (const sample of second) {
+      mode.push(sample);
+      const view = mode.view(sample.time);
+      if (view.state === 'heating' && view.boilEta !== null && sample.time >= utc('08:22:44') + 240 * SECOND) {
+        errors.push((view.boilEta - boilAt) / SECOND);
+      }
+    }
+    // From four minutes in (the boil came at 6 min 19 s). Before that the
+    // climb was still speeding up and the estimate was up to two minutes late.
+    expect(errors.length).toBeGreaterThan(15);
+    expect(Math.max(...errors.map(Math.abs))).toBeLessThan(60);
+    expect(mode.getCalibration().plateauC).toBeCloseTo(45.05, 1); // moved towards this run's 44.2
   });
 });
 
@@ -326,6 +389,40 @@ describe('coffee mode on made-up curves', () => {
     expect(events.map((e) => e.type)).toEqual(['press_due', 'cycle']);
     expect(events[1]!.detail.how).toBe('timeout');
     expect(mode.view(T0 + 12 * MINUTE).state).toBe('idle');
+  });
+
+  it('starts the next round when the burner is lit again before "done" was tapped', () => {
+    const mode = new CoffeeMode({ steepSeconds: 60 }, { plateauC: 45.6, runs: 2 });
+    const samples = room(300);
+    replay(mode, samples);
+    const poured = T0 + 5 * MINUTE;
+    mode.command(poured, 'pour');
+    // Nobody taps Done. Three minutes later the kettle goes back on.
+    const lit = poured + 3 * MINUTE;
+    const events = replay(mode, [
+      ...synth(poured + 5 * SECOND, 170, () => 24.4),
+      ...synth(lit, 200, climb),
+    ]);
+    expect(events.map((e) => e.type)).toEqual(['press_due', 'cycle', 'heating']);
+    expect(events[1]!.detail).toMatchObject({ how: 'next_started', pour_at: poured });
+    expect(Math.abs(timeOf(events, 'heating') - lit)).toBeLessThanOrEqual(10 * SECOND);
+    const view = mode.view(lit + 200 * SECOND);
+    expect(view).toMatchObject({ state: 'heating', confirmed: true, cycle: { pourAt: null } });
+    expect(view.lastCycle).toMatchObject({ pourAt: poured });
+  });
+
+  it('stays on "press now" when something warm passes while it waits', () => {
+    const mode = new CoffeeMode({ steepSeconds: 60 });
+    replay(mode, room(300));
+    const poured = T0 + 5 * MINUTE;
+    mode.command(poured, 'pour');
+    const events = replay(mode, [
+      ...synth(poured + 5 * SECOND, 170, () => 24.4),
+      ...synth(poured + 180 * SECOND, 30, (t) => 25.4 + 0.1 * t),
+      ...synth(poured + 215 * SECOND, 200, () => 28.4),
+    ]);
+    expect(events.map((e) => e.type)).toEqual(['press_due']);
+    expect(mode.view(poured + 415 * SECOND).state).toBe('press');
   });
 
   it('can be reset from any point', () => {

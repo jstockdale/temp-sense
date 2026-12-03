@@ -4,7 +4,7 @@ import { loadConfig } from '../hub/src/config.js';
 import { Ingest } from '../hub/src/ingest.js';
 import { ModeManager } from '../hub/src/modes/manager.js';
 import { buildServer, parseDuration, parseTime } from '../hub/src/server.js';
-import { addressFromPath, usableRssi } from '../hub/src/sources/ble.js';
+import { addressFromPath, monitorProperties, usableRssi } from '../hub/src/sources/ble.js';
 import { parseLine } from '../hub/src/sources/serial.js';
 import { simulate, simulatedHistory, SIM_SENSOR_ID } from '../hub/src/sources/sim.js';
 import { chooseBucket, Store } from '../hub/src/store.js';
@@ -93,6 +93,17 @@ describe('Bluetooth device paths', () => {
     expect(addressFromPath('/org/bluez/hci0/dev_DF_97_10_AE_5E_42')).toBe(SENSOR);
     expect(addressFromPath('/org/bluez/hci0')).toBeNull();
     expect(addressFromPath('/org/bluez/hci0/dev_DF_97_10_AE_5E_42/service0001')).toBeNull();
+  });
+
+  it('asks BlueZ for every broadcast from devices with the BTHome flags', () => {
+    const properties = monitorProperties();
+    expect(properties.Type).toMatchObject({ signature: 's', value: 'or_patterns' });
+    // 0 = pass on every advertisement; BlueZ's default (255) passes on one per device.
+    expect(properties.RSSISamplingPeriod).toMatchObject({ signature: 'q', value: 0 });
+    const patterns = properties.Patterns!.value as [number, number, Buffer][];
+    expect(properties.Patterns!.signature).toBe('a(yyay)');
+    // (offset 0, AD type 0x01 flags, 0x06): the one pattern BlueZ 5.85 was seen to match.
+    expect(patterns.map(([offset, type, bytes]) => [offset, type, [...bytes]])).toContainEqual([0, 0x01, [0x06]]);
   });
 
   it('drops the "not available" signal strength', () => {
@@ -268,7 +279,7 @@ describe('configuration', () => {
     const real = loadConfig({}, '/srv/temp-sense');
     expect(real).toMatchObject({
       port: 8080, dataDir: '/srv/temp-sense/data', serial: 'auto', sim: 'off', mqtt: null,
-      ble: { enabled: true, adapter: null, rescanMs: 2500 },
+      ble: { enabled: true, adapter: null, monitor: true, rescanMs: 2500 },
     });
     const sim = loadConfig({ TEMP_SENSE_SIM: '1', TEMP_SENSE_BLE: 'off' }, '/srv/temp-sense');
     expect(sim.dataDir).toBe('/srv/temp-sense/data-sim');
@@ -278,6 +289,7 @@ describe('configuration', () => {
     });
     expect(sim.ble.enabled).toBe(false);
     expect(loadConfig({ TEMP_SENSE_BLE: 'hci1' }).ble).toMatchObject({ enabled: true, adapter: 'hci1' });
+    expect(loadConfig({ TEMP_SENSE_BLE_MONITOR: 'off' }).ble.monitor).toBe(false);
     expect(() => loadConfig({ TEMP_SENSE_PORT: 'eighty' })).toThrow(/TEMP_SENSE_PORT/);
   });
 });
@@ -375,6 +387,22 @@ describe('HTTP API', () => {
     const metrics = (await app.inject('/metrics')).body;
     expect(metrics).toContain(`temp_sense_online{sensor="${SENSOR}",name="${SENSOR}"} 0`);
     expect(metrics).not.toMatch(/temp_sense_object_celsius\{/);
+  });
+
+  it('shuts down promptly while a page is still listening to the event stream', async () => {
+    const { app, ingest } = serve(T0);
+    ingest.reading(reading({ seq: 1 }));
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const address = app.server.address();
+    if (address === null || typeof address === 'string') throw new Error('no port');
+    const response = await fetch(`http://127.0.0.1:${address.port}/api/stream`);
+    const reader = response.body!.getReader();
+    await reader.read(); // the stream is open and has delivered something
+    const started = Date.now();
+    await app.close();
+    expect(Date.now() - started).toBeLessThan(2000);
+    close = null;
+    await reader.cancel().catch(() => {});
   });
 
   it('pushes readings to event-stream listeners', async () => {

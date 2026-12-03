@@ -38,7 +38,16 @@ fi
 git -C "$root" rev-parse --short HEAD > "$app/VERSION" 2> /dev/null || true
 if ! git -C "$root" diff --quiet 2> /dev/null; then echo "plus uncommitted changes" >> "$app/VERSION"; fi
 
-if systemctl --user cat temp-sense.service > /dev/null 2>&1; then
+# The unit file is part of what is deployed.
+unit="$HOME/.config/systemd/user/temp-sense.service"
+if [ -f "$unit" ] && ! cmp -s "$root/deploy/temp-sense.service" "$unit"; then
+  cp "$root/deploy/temp-sense.service" "$unit"
+  systemctl --user daemon-reload
+fi
+
+if [ -n "${TEMP_SENSE_NO_RESTART:-}" ]; then
+  echo "deployed to $app; not restarted (TEMP_SENSE_NO_RESTART is set)"
+elif systemctl --user cat temp-sense.service > /dev/null 2>&1; then
   systemctl --user restart temp-sense.service
   echo "deployed to $app and restarted the service"
 else

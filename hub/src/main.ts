@@ -95,7 +95,7 @@ async function main(): Promise<void> {
   // to look at: one in a mode and one plain.
   if (config.sim !== 'off') sources.push(new SimSource(handlers));
   if (kettleReplay) sources.push(new KettleReplaySource(handlers, kettleReplay.samples, kettleReplay.startAt));
-  if (config.ble.enabled) sources.push(new BleSource(handlers, config.ble.adapter, config.ble.rescanMs));
+  if (config.ble.enabled) sources.push(new BleSource(handlers, config.ble));
   if (config.serial !== 'off') sources.push(new SerialSource(handlers, config.serial));
   if (sources.length === 0) log('warning: every source is switched off; the hub will only serve stored history');
   for (const source of sources) await source.start();
@@ -112,6 +112,13 @@ async function main(): Promise<void> {
     if (closing) return;
     closing = true;
     log(`${signal}: shutting down`);
+    // Whatever happens below, be gone in a few seconds: a hub that will not
+    // stop loses readings for as long as it hangs.
+    setTimeout(() => {
+      log('shutdown is taking too long; exiting anyway');
+      store.close();
+      process.exit(0);
+    }, 5000).unref();
     clearInterval(pruneTimer);
     modes.stop();
     await Promise.allSettled(sources.map((source) => source.stop()));

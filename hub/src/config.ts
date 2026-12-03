@@ -6,7 +6,14 @@ export interface Config {
   dataDir: string;
   /** Directory holding the built web page, or null to serve the API only. */
   webDir: string | null;
-  ble: { enabled: boolean; adapter: string | null; rescanMs: number };
+  ble: {
+    enabled: boolean;
+    adapter: string | null;
+    /** Use BlueZ's advertisement monitor where it exists (it catches every broadcast). */
+    monitor: boolean;
+    /** Without a monitor: milliseconds between scan restarts. */
+    rescanMs: number;
+  };
   /** 'auto' looks for a XIAO, 'off' disables USB, anything else is a device path. */
   serial: string;
   /** 'mug' is a made-up sensor; 'kettle' replays a recorded boil at its real speed. */
@@ -44,6 +51,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
     ble: {
       enabled: !bleOff,
       adapter: bleOff || ['on', '1', 'true', 'yes', ''].includes(ble.toLowerCase()) ? null : ble,
+      monitor: !['off', '0', 'false', 'no'].includes((env.TEMP_SENSE_BLE_MONITOR ?? 'on').toLowerCase()),
       rescanMs: number(env, 'TEMP_SENSE_BLE_RESCAN_S', 2.5) * 1000,
     },
     serial: (env.TEMP_SENSE_SERIAL ?? 'auto').trim() || 'auto',

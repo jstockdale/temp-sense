@@ -4,7 +4,7 @@ A non-contact temperature sensor you can point at something (a mug, a pan, a
 radiator, a 3D printer bed) and read from anywhere on the network.
 
 - **Sensor**: a Seeed XIAO nRF52840 reading a Waveshare Infrared Temperature
-  Sensor (Melexis MLX90614) every 5 seconds.
+  Sensor (Melexis MLX90614) every 2 seconds.
 - **Hub**: a small Node program on any Linux machine with Bluetooth or a free
   USB port. It keeps the history and serves a web page, a JSON API, a live
   event stream, CSV, Prometheus metrics and (optionally) MQTT.
@@ -101,7 +101,7 @@ firmware/build.sh
 
 What you should see:
 
-- a short **green flash every 5 s** for each good reading, **red** for a
+- a short **green flash every 2 s** for each good reading, **red** for a
   failed one;
 - on USB serial (115200 baud), one JSON object per line:
 
@@ -160,7 +160,8 @@ real history.
 | `TEMP_SENSE_HOST` | `0.0.0.0` | `127.0.0.1` to keep it to this machine |
 | `TEMP_SENSE_DATA` | `data` | where `temp-sense.sqlite` lives |
 | `TEMP_SENSE_BLE` | `on` | `off`, or an adapter name such as `hci1` |
-| `TEMP_SENSE_BLE_RESCAN_S` | `2.5` | see "Bluetooth on Linux" below; `0` to disable |
+| `TEMP_SENSE_BLE_MONITOR` | `on` | `off` to use the scanning fallback even where monitoring is available; see "Bluetooth on Linux" |
+| `TEMP_SENSE_BLE_RESCAN_S` | `2.5` | fallback only: seconds between scan restarts; `0` to disable |
 | `TEMP_SENSE_SERIAL` | `auto` | `off`, or a device path such as `/dev/ttyACM0` |
 | `TEMP_SENSE_MQTT_URL` | unset | e.g. `mqtt://user:pass@broker:1883` to turn MQTT on |
 | `TEMP_SENSE_MQTT_PREFIX` | `temp-sense` | |
@@ -204,6 +205,9 @@ ports and no real sensor, and can run alongside it.
 
 A service cannot keep a sleeping machine awake: the hub records nothing while
 the computer is suspended.
+
+For the hub to receive every Bluetooth reading, also run
+`scripts/enable-bluetooth-monitoring.sh` once (see "Bluetooth on Linux").
 
 ## Locations and modes
 
@@ -259,8 +263,9 @@ What to know about how far to trust it:
 - The sensor gives one number for everything in its view. **Anything else
   heating up in view looks like the kettle**: a pan on the next burner will
   start a cycle.
-- With a reading every 5 s, the pour is timed to about ±3 s, and a pour that
-  takes less than 5 s can fall between two readings and be missed. That is
+- With a reading every 2 s the pour is timed to about a second. On a hub
+  that cannot receive every broadcast (see "Bluetooth on Linux") readings
+  arrive less evenly and a very quick pour could still be missed; that is
   what "Start steep timer" is for.
 - "Heating" appears within about 30 s of lighting, as a guess marked "still
   checking", because half a minute of one number cannot tell a burner from
@@ -365,7 +370,9 @@ With the default prefix and a sensor whose address is `DF:97:10:AE:5E:42`:
 
 ### Bluetooth, for your own receivers
 
-The sensor broadcasts a non-connectable advertisement every 500 ms:
+The sensor takes a reading every 2 s and broadcasts the newest one every
+250 ms (so each reading goes out eight times) as a non-connectable
+advertisement:
 flags, the name, and BTHome v2 service data (UUID `0xFCD2`):
 
 ```
@@ -379,20 +386,65 @@ Readings are not encrypted: anyone in radio range can read the temperature.
 
 ## Bluetooth on Linux
 
-While scanning, a Bluetooth controller reports each address once and then
-filters its later advertisements, even when their contents have changed.
-BlueZ runs scans of about 10 s back to back, so a plain BlueZ listener gets
-one advertisement per sensor per ~10.5 s. Measured here (BlueZ 5.85): with
-the sensor sampling every 5 s the hub stored exactly every second sample.
+The sensor sends each reading eight times, so the radio side has plenty of
+margin. What decides how many readings the hub gets is how Linux's Bluetooth
+service (BlueZ) is asked to listen. The hub knows two ways and uses the better
+one it finds; its log says which.
 
-The hub therefore stops and restarts the scan every 2.5 s, which clears the
-filter; with that it stored 19 of 19 consecutive samples. The cleaner fix is
-BlueZ's advertisement-monitor interface, which only exists when `bluetoothd`
-runs with experimental features on; the hub does not use it yet.
+**Advertisement monitor (every reading).** The hub registers a monitor and
+BlueZ scans passively in the background with the Bluetooth chip's duplicate
+filter off. This needs a one-time change to the machine's Bluetooth settings,
+because the interface is off by default:
 
-Scanning continuously takes radio time away from other Bluetooth use on the
-same adapter (audio in particular). If that matters on the hub machine, use
-USB there and set `TEMP_SENSE_BLE=off`.
+```bash
+scripts/enable-bluetooth-monitoring.sh
+```
+
+It needs sudo, edits three lines of `/etc/bluetooth/main.conf` (keeping the
+original beside it) and restarts the Bluetooth service, so connected Bluetooth
+devices drop for a few seconds. `scripts/enable-bluetooth-monitoring.sh undo`
+puts the original back. The script's header says what each line does.
+
+**Scanning, restarted every 2.5 s (fallback).** Used when the monitor
+interface is not there. During an ordinary scan the Bluetooth chip reports
+each address once and then suppresses its later broadcasts as duplicates, even
+when their contents have changed; stopping and restarting the scan clears
+that, but a restart itself takes a second or two.
+
+Measured on the development machine (BlueZ 5.85, a Qualcomm chip), sensor
+about a metre away at -50 dBm, counting readings by their sequence numbers:
+
+| How the hub listened | Sensor sending every | Readings received |
+|---|---|---|
+| Plain scan, any filter BlueZ offers | 2 s | about 1 in 5 (one per ~11 s) |
+| Scan restarted every 2.5 s | 5 s | 19 of 19 |
+| Scan restarted every 2.5 s | 2 s | 19 of 32 |
+| Scan restarted every 1 s | 2 s | 20 of 32 |
+| Monitor, BlueZ's default scan (listening half the time) | 2 s | 91 of 93 |
+| Monitor, listening all the time (what the script sets) | 2 s | 153 of 153 |
+
+With the monitor, the hub also kept every reading while another program was
+scanning, and when the Bluetooth service was restarted underneath it the hub
+re-registered by itself (11 s without readings; the retry has since been
+shortened).
+
+Things found on the way that may save someone time:
+
+- The monitor only reported matches for a pattern on the advertisement's
+  flags field (type 0x01 equal to 0x06, which BTHome prescribes). Patterns on
+  the BTHome service data or on the device name were accepted, and the kernel
+  was passing every advertisement up, but BlueZ 5.85 never reported a match.
+  The flags pattern is the one Home Assistant uses too. It also matches other
+  devices nearby; the hub ignores anything that is not a temp-sense payload.
+- The monitor's `RSSISamplingPeriod` has to be 0 ("all advertisements");
+  BlueZ's default of 255 passes on only the first from each device.
+- These numbers are from one machine at close range. Further away, fewer of
+  the eight repeats get through and some readings will be missed; that has
+  not been measured yet.
+
+Listening continuously takes radio time away from other Bluetooth use on the
+same adapter. If that matters on the hub machine, use USB there and set
+`TEMP_SENSE_BLE=off`.
 
 ## Tests
 

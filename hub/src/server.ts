@@ -118,7 +118,10 @@ type Query = Record<string, string | undefined>;
 export function buildServer(deps: ServerDeps): FastifyInstance {
   const { ingest, store, modes } = deps;
   const now = deps.now ?? Date.now;
-  const app = Fastify({ logger: false });
+  // On close, drop connections that are still open. The live event stream to
+  // each open page never finishes by itself, and without this a shutdown
+  // waits for every page to be closed (measured: systemd gave up after 90 s).
+  const app = Fastify({ logger: false, forceCloseConnections: true });
   const streams = new Set<ServerResponse>();
 
   // Any page on the network may read the API from a browser.

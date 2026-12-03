@@ -5,16 +5,20 @@
 // that it fits in the 31-byte advertisement next to the readings.
 #define DEVICE_NAME "temp-sense"
 
-#define FIRMWARE_VERSION "0.1.0"
+#define FIRMWARE_VERSION "0.2.0"
 
 // How often the sensor is read. The MLX90614 datasheet (4.1.4.3.13) warns that
-// reading continuously disturbs the measurement, so keep this at 1000 or more.
-#define SAMPLE_PERIOD_MS 5000
+// reading continuously disturbs the measurement, and its output takes 0.14 s
+// to settle (table 12), so keep this at 1000 or more.
+//
+// 2 s, down from 5 s, so that a kettle being lifted cannot fall between two
+// readings and the burner going off shows within a few seconds.
+#define SAMPLE_PERIOD_MS 2000
 
 // How often the current reading is broadcast. Each reading is repeated
-// SAMPLE_PERIOD_MS / ADV_INTERVAL_MS times, so a listener that misses a few
-// broadcasts still gets it.
-#define ADV_INTERVAL_MS 500
+// SAMPLE_PERIOD_MS / ADV_INTERVAL_MS times (8 here), so a listener that
+// misses a few broadcasts still gets it.
+#define ADV_INTERVAL_MS 250
 
 // Radio power in dBm. The nRF52840 accepts -40, -20, -16, -12, -8, -4, 0, 2,
 // 3, 4, 5, 6, 7, 8.

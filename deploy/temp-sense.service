@@ -16,6 +16,8 @@ EnvironmentFile=-%h/.config/temp-sense/temp-sense.env
 ExecStart=/usr/bin/node dist/hub/main.js
 Restart=on-failure
 RestartSec=5
+# The hub stops within a few seconds; do not wait the default 90 for it.
+TimeoutStopSec=15
 
 [Install]
 WantedBy=default.target
