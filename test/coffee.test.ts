@@ -709,3 +709,46 @@ describe('a sensor switched on after the burner was lit', () => {
     expect(Math.abs(heating.time - (start + 120 * SECOND))).toBeLessThan(15 * SECOND);
   });
 });
+
+describe('something warm that is not a burner', () => {
+  // 2026-12-03, 19:30 UTC: masking tape being stuck on an electric kettle at
+  // the edge of the sensor's view. Hands in view for half a minute, then the
+  // kettle on its own, now reading 1.8 degC higher than before. One reading
+  // every 2 s, as recorded. The page showed "Heating" for 55 s.
+  const readings = [
+    26.31, 26.61, 26.77, 26.41, 26.71, 27.15, 27.23, 26.93, 26.67, 26.55, 26.49, 26.49, 29.85, 30.25, 29.99, 30.03, 28.79,
+    29.77, 30.05, 29.97, 30.31, 30.05, 30.51, 30.43, 29.85, 28.63, 28.17, 28.23, 28.19, 28.25, 28.05, 28.13, 28.17, 27.91,
+    28.23, 28.17, 28.17, 28.13, 28.11, 28.17, 28.17, 28.19, 28.13, 28.31, 28.31, 28.19, 28.11, 28.37, 28.19, 28.11, 28.25,
+    28.05, 28.17, 28.25, 28.17, 28.19, 28.19, 28.39, 28.33, 28.19, 28.07, 28.51, 28.33, 28.19, 28.05, 28.25, 28.33, 28.31,
+  ];
+  const start = utc('19:30:20');
+  const quiet: Sample[] = [];
+  for (let t = 180; t > 0; t -= 2) quiet.push({ time: start - t * SECOND, value: 26.4 + 0.1 * Math.sin(t) });
+  const samples = [...quiet, ...readings.map((value, i) => ({ time: start + i * 2 * SECOND, value }))];
+
+  it('is let go within seconds of dropping back, not after a minute', () => {
+    const mode = new CoffeeMode(undefined, { plateauC: 58.13, runs: 1 });
+    let shownHeating = 0;
+    const events: ModeEvent[] = [];
+    for (const sample of samples) {
+      events.push(...mode.push(sample));
+      if (mode.view(sample.time).state === 'heating') shownHeating += 2;
+    }
+    expect(events).toEqual([]); // nothing was ever confirmed or recorded
+    expect(mode.view(samples[samples.length - 1]!.time).state).toBe('idle');
+    expect(shownHeating).toBeLessThanOrEqual(12); // seconds; it was 55
+  });
+
+  it('is let go when it simply stays put', () => {
+    // The same jump, but whatever it is then stays exactly where it is.
+    const still = [...quiet, ...Array.from({ length: 60 }, (_, i) => ({ time: start + i * 2 * SECOND, value: i < 12 ? 26.5 : 29.9 + 0.012 * i + 0.1 * Math.sin(i) }))];
+    const mode = new CoffeeMode();
+    let shownHeating = 0;
+    for (const sample of still) {
+      mode.push(sample);
+      if (mode.view(sample.time).state === 'heating') shownHeating += 2;
+    }
+    expect(mode.view(still[still.length - 1]!.time).state).toBe('idle');
+    expect(shownHeating).toBeLessThanOrEqual(30);
+  });
+});

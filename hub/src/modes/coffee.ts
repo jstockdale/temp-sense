@@ -128,6 +128,17 @@ const K = {
   flatAfterMs: 75 * SECOND,
   flatSlope: 0.6,
   /**
+   * It is dropped sooner in two cases a burner cannot produce: two readings
+   * running `guessDrop` below the highest level so far (the recorded runs
+   * never dip more than 0.5 once lit), or, from `steadyAfterMs` on, all the
+   * readings of the last `steadyWindowMs` within `steadySpread` of each other
+   * (the slowest recorded climb gains 0.9 degC in that time).
+   */
+  guessDrop: 1.2,
+  steadyAfterMs: 40 * SECOND,
+  steadyWindowMs: 30 * SECOND,
+  steadySpread: 0.45,
+  /**
    * Two minutes in, a real burner has gained at least `confirmRise` and is
    * still climbing at `confirmSlope` over the last 90 s. Only then is "burner
    * lit" recorded. (A recording of the sensor being handled before it was
@@ -509,6 +520,26 @@ export class CoffeeMode {
       };
       this.fallenBack = rise < K.liftedBy ? this.fallenBack + 1 : 0;
       if (this.fallenBack >= 2) return cancel();
+      // A burner under a kettle only goes up. Two readings running that are
+      // well below the highest level reached so far: whatever lifted the
+      // reading has gone again (a hand at the kettle read 30 degC for half a
+      // minute, then 28.2).
+      const sinceStart = this.samples.filter((s) => s.time >= start);
+      let peak = -Infinity;
+      for (let i = 2; i < sinceStart.length; i++) {
+        peak = Math.max(peak, median([sinceStart[i - 2]!.value, sinceStart[i - 1]!.value, sinceStart[i]!.value]));
+      }
+      const lastTwo = sinceStart.slice(-2);
+      if (lastTwo.length === 2 && lastTwo.every((s) => peak - s.value >= K.guessDrop)) return cancel();
+      // ... and it keeps going up. Half a minute in which the reading stays
+      // within a few tenths of a degree is something warm standing still.
+      if (elapsed >= K.steadyAfterMs) {
+        const window = this.lastWindow(K.steadyWindowMs, sample.time);
+        if (window.length >= 8) {
+          const values = window.map((s) => s.value);
+          if (Math.max(...values) - Math.min(...values) <= K.steadySpread) return cancel();
+        }
+      }
       if (elapsed >= K.flatAfterMs) {
         const lastMinute = this.slopePerMinute(MINUTE, sample.time);
         if (lastMinute !== null && lastMinute < K.flatSlope) return cancel();
