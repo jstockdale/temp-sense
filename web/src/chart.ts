@@ -163,6 +163,8 @@ export class HistoryChart {
     this.data = data;
     this.unit = unit;
     this.markers = markers;
+    // For anything outside that wants to know which stretch is loaded (and for tests).
+    this.host.dataset.loaded = `${Math.round(data.from)},${Math.round(data.to)}`;
     if (this.plot) {
       this.plot.batch(() => {
         this.plot!.setData(data.columns, false);
@@ -176,14 +178,13 @@ export class HistoryChart {
   }
 
   /**
-   * Shows the stretch of time `ms` later than the one loaded (negative is
-   * earlier) without loading anything, for following a drag: the lines, the
-   * markers and the time labels move, and the temperature axis stays where
-   * it is. Readings not loaded yet are simply blank until they arrive.
+   * Shows the stretch of time from `from` to `to` with whatever readings are
+   * loaded, for following a drag: the lines, the markers and the time labels
+   * move, and the temperature axis stays where it is. Readings not loaded
+   * yet are blank until they arrive.
    */
-  slideTime(ms: number): void {
-    if (!this.plot || !this.data) return;
-    this.plot.setScale('x', { min: this.data.from + ms, max: this.data.to + ms });
+  showTime(from: number, to: number): void {
+    this.plot?.setScale('x', { min: from, max: to });
   }
 
   /** What the zoom buttons can do right now. */

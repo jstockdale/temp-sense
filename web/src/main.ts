@@ -368,11 +368,13 @@ function renderControls(): void {
   // The chart's own subtitle says which stretch is on screen.
   chip.textContent = live ? 'Live' : 'Paused';
   chip.title = live ? 'The chart follows new readings as they arrive' : 'The chart is showing the past and is not updating. Click to return to live.';
-  $('chart').parentElement!.dataset.paused = String(!live);
   for (const button of document.querySelectorAll<HTMLButtonElement>('[data-unit]')) {
     button.setAttribute('aria-pressed', String(button.dataset.unit === state.unit));
   }
 }
+
+/** The stretch of time a drag in progress has pulled the chart to, which the loaded readings may not cover yet. */
+let dragWindow: { from: number; to: number } | null = null;
 
 function renderHistory(): void {
   const history = state.history;
@@ -386,6 +388,8 @@ function renderHistory(): void {
     .filter((event) => event.type in MARKER_LABELS)
     .map((event) => ({ time: event.time_ms, label: MARKER_LABELS[event.type]! }));
   chart.set(toChartData(history, state.unit, gapThreshold(history, sensor.period_ms)), state.unit, markers);
+  // Readings asked for a moment ago, drawn under a chart that has been pulled further since.
+  if (dragWindow) chart.showTime(dragWindow.from, dragWindow.to);
 
   const averaged = history.count.some((n) => n > 1);
   // Scrolled back: lead with which stretch this is (to the minute), since it is not the present.
@@ -478,7 +482,8 @@ function renderCycles(sensor: SensorJson): void {
       : 'The last 30 days, newest first. A dash means that step was not seen. Brew is pour to press where "Pressed" was tapped, otherwise the timer\'s length.';
 }
 
-async function loadHistory(): Promise<void> {
+/** Loads what the chart should show. `light` leaves the list of past cycles alone: for the many loads of a drag. */
+async function loadHistory(light = false): Promise<void> {
   const sensor = shownSensor();
   if (!sensor) return;
   historyRequest?.abort();
@@ -495,18 +500,18 @@ async function loadHistory(): Promise<void> {
     const [history, events, month] = await Promise.all([
       fetchHistory(sensor.id, chartWhen(), points, request.signal),
       sensor.mode ? fetchEvents(sensor.id, chartWhen(), request.signal) : none,
-      sensor.mode ? fetchEvents(sensor.id, '30d', request.signal) : none,
+      sensor.mode && !light ? fetchEvents(sensor.id, '30d', request.signal) : none,
     ]);
     if (request.signal.aborted) return;
     state.history = history;
     state.events = events;
-    state.cycles = month.filter((event) => event.type === 'cycle');
+    if (!light) state.cycles = month.filter((event) => event.type === 'cycle');
     renderHistory();
     $('chart').dataset.loading = 'false';
   } catch (error) {
     if (request.signal.aborted) return;
     // A chart left where it was dragged to goes back to what it has.
-    chart.slideTime(0);
+    if (!dragWindow && state.history) chart.showTime(state.history.from_ms, state.history.to_ms);
     console.warn('history failed', error);
   }
   // Keep the chart moving: reload once per bucket, at least every 10 s and at
@@ -672,12 +677,26 @@ $('live').addEventListener('click', () => moveView(Infinity));
   // pen and a finger. While everything is fitted there is nothing to slide,
   // and a finger moving up or down scrolls the page as anywhere else (the
   // stylesheet switches that with data-zoomed).
-  let drag: { x: number; y: number; pointer: number; way: 'time' | 'temperature' | 'neither' | null } | null = null;
+  let drag: {
+    x: number;
+    y: number;
+    pointer: number;
+    way: 'time' | 'temperature' | 'neither' | null;
+    /** Where the chart's right-hand edge was, and what the view was, when the drag began. */
+    end: number;
+    viewEnd: number | null;
+  } | null = null;
+  let fetching: number | undefined;
   host.addEventListener('pointerdown', (event) => {
-    if (event.button === 0 && event.isPrimary) drag = { x: event.clientX, y: event.clientY, pointer: event.pointerId, way: null };
+    if (event.button !== 0 || !event.isPrimary) return;
+    drag = {
+      x: event.clientX, y: event.clientY, pointer: event.pointerId, way: null,
+      end: state.history?.to_ms ?? hubNow(), viewEnd: state.viewEnd,
+    };
   });
   host.addEventListener('pointermove', (event) => {
-    if (!drag || event.pointerId !== drag.pointer) return;
+    const sensor = shownSensor();
+    if (!drag || event.pointerId !== drag.pointer || !sensor) return;
     const dx = event.clientX - drag.x;
     const dy = event.clientY - drag.y;
     if (drag.way === null) {
@@ -690,10 +709,21 @@ $('live').addEventListener('click', () => moveView(Infinity));
       }
     }
     if (drag.way === 'time') {
-      // Dragging to the right brings earlier readings into view. The chart
-      // is redrawn at the shifted time as it is pulled, so the readings and
-      // their time labels move and the temperature axis stays put.
-      chart.slideTime(-pixelsToTime(dx));
+      // Dragging to the right brings earlier readings into view. The chart is
+      // redrawn at the new time at once, so the readings and their time
+      // labels follow the pointer and the temperature axis stays put; the
+      // readings for the part pulled into view are fetched as it goes, a few
+      // times a second, so they appear during the drag and not after it.
+      const to = Math.min(hubNow(), Math.max(earliestEnd(sensor), drag.end - pixelsToTime(dx)));
+      dragWindow = { from: to - RANGE_MS[state.range]!, to };
+      chart.showTime(dragWindow.from, dragWindow.to);
+      fetching ??= window.setTimeout(() => {
+        fetching = undefined;
+        if (!dragWindow) return;
+        state.viewEnd = dragWindow.to >= hubNow() - 1000 ? null : dragWindow.to;
+        render();
+        void loadHistory(true);
+      }, 120);
     } else if (drag.way === 'temperature') {
       chart.panY(dy);
       drag.y = event.clientY;
@@ -701,14 +731,24 @@ $('live').addEventListener('click', () => moveView(Infinity));
   });
   const release = (event: PointerEvent): void => {
     if (!drag || event.pointerId !== drag.pointer) return;
-    const dx = event.clientX - drag.x;
-    const way = drag.way;
+    const { way, end, viewEnd } = drag;
+    const shown = dragWindow;
     drag = null;
+    dragWindow = null;
+    window.clearTimeout(fetching);
+    fetching = undefined;
     delete host.dataset.dragging;
-    // The chart stays where it was let go while that stretch is loaded and
-    // drawn in its place; if there was nowhere to go, it returns now.
-    const loading = way === 'time' && event.type === 'pointerup' && moveView(-pixelsToTime(dx));
-    if (!loading && way === 'time') chart.slideTime(0);
+    if (way !== 'time' || !shown) return;
+    if (event.type === 'pointerup') {
+      // Settle exactly where it was let go; as with "Later", ending up close
+      // to the present after moving later means back to live.
+      const margin = shown.to > end ? RANGE_MS[state.range]! / 20 : 1000;
+      state.viewEnd = shown.to >= hubNow() - margin ? null : shown.to;
+    } else {
+      state.viewEnd = viewEnd; // the drag was taken away (a call, a gesture): back to where it began
+    }
+    render();
+    void loadHistory();
   };
   host.addEventListener('pointerup', release);
   host.addEventListener('pointercancel', release);

@@ -892,11 +892,6 @@ dialog form {
   margin-right: 8px;
   font-size: 0.8em;
 }
-.chart-wrap[data-paused='true'] {
-  outline: 2px solid var(--warning);
-  outline-offset: 4px;
-  border-radius: 6px;
-}
 
 /* The chart takes sideways drags itself and leaves up-and-down swipes to
    scroll the page. Once the temperature axis is zoomed, up and down belongs
