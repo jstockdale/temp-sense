@@ -121,6 +121,11 @@ export class HistoryChart {
    * runs off the top.
    */
   private zoom = 1;
+  /**
+   * How many degrees the zoomed axis has been slid up from where the zoom
+   * puts it, by dragging the chart. Always 0 while everything is fitted.
+   */
+  private shift = 0;
   /** Called whenever what the zoom buttons can do may have changed. */
   onZoomChange: ((state: ZoomState) => void) | null = null;
   private readonly dots: HTMLElement[];
@@ -153,6 +158,8 @@ export class HistoryChart {
   }
 
   set(data: ChartData, unit: Unit, markers: Marker[] = []): void {
+    // A slide is in degrees of one unit; it means nothing in the other.
+    if (unit !== this.unit) this.shift = 0;
     this.data = data;
     this.unit = unit;
     this.markers = markers;
@@ -191,8 +198,22 @@ export class HistoryChart {
 
   private setZoom(zoom: number): void {
     this.zoom = zoom < 1.01 ? 1 : zoom;
+    if (this.zoom === 1) this.shift = 0;
     this.plot?.setScale('y', this.yRange());
     this.onZoomChange?.(this.zoomState);
+  }
+
+  /**
+   * Slides a zoomed temperature axis as the chart is dragged: `pixels` down
+   * the screen brings higher temperatures into view. Does nothing while
+   * everything is fitted, since nothing is out of view then.
+   */
+  panY(pixels: number): void {
+    const plot = this.plot;
+    if (!plot || this.effectiveZoom() <= 1 || plot.over.clientHeight === 0) return;
+    const { min, max } = this.yRange();
+    this.shift += ((max - min) * pixels) / plot.over.clientHeight;
+    plot.setScale('y', this.yRange());
   }
 
   /** The furthest in the axis may go with what is on screen: down to MIN_SPAN degrees. */
@@ -226,8 +247,20 @@ export class HistoryChart {
   }
 
   private yRange(): { min: number; max: number } {
-    const [min, max] = zoomedRange(...this.extremes(), this.effectiveZoom());
+    const [min, max] = this.rangeFor(...this.extremes());
     return { min, max };
+  }
+
+  /** The axis for readings from `low` to `high`: fitted, zoomed, and slid as far as it has been dragged. */
+  private rangeFor(low: number, high: number): [number, number] {
+    const zoom = this.effectiveZoom();
+    const [min, max] = zoomedRange(low, high, zoom);
+    if (zoom <= 1) return [min, max];
+    // The window may be slid until half of it is beyond everything there is to see, and no further.
+    const [fitLow, fitHigh] = fitRange(low, high);
+    const half = (max - min) / 2;
+    this.shift = Math.min(fitHigh + half - max, Math.max(fitLow - half - min, this.shift));
+    return [min + this.shift, max + this.shift];
   }
 
   private rebuild(): void {
@@ -256,7 +289,7 @@ export class HistoryChart {
         x: { time: true, min: this.data.from, max: this.data.to },
         y: {
           // Room above and below, and never a span so small that sensor noise fills the plot.
-          range: (_plot, min, max) => zoomedRange(min, max, this.effectiveZoom()),
+          range: (_plot, min, max) => this.rangeFor(min, max),
         },
       },
       axes: [

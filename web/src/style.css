@@ -898,12 +898,17 @@ dialog form {
   border-radius: 6px;
 }
 
-/* The chart takes sideways drags and two-finger pinches itself, and leaves
-   up-and-down swipes to scroll the page. The plot slides inside its frame
-   while it is dragged. */
+/* The chart takes sideways drags itself and leaves up-and-down swipes to
+   scroll the page. Once the temperature axis is zoomed, up and down belongs
+   to the chart too: it slides the axis. The plot slides inside its frame
+   while it is dragged sideways. */
 .chart {
   overflow: hidden;
   touch-action: pan-y;
+}
+.chart[data-zoomed='true'] {
+  touch-action: none;
+  cursor: grab;
 }
 .chart[data-dragging='true'] {
   cursor: grabbing;

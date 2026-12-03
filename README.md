@@ -324,9 +324,13 @@ The chart covers the last 1, 3, 6, 12 or 24 hours, or 3, 7 or 30 days.
   itself. To look closely at a small change with a tall event in the same
   chart, use "+" in the chart's top right corner: the lowest reading stays
   near the bottom and the top of the axis comes down towards it, so the tall
-  event runs off the top and the small one fills the chart. "−" steps back
-  out, and "Fit", or a double-click on the chart, shows everything again. The
-  level chosen is kept when the range or the stretch of time changes.
+  event runs off the top and the small one fills the chart. Once zoomed,
+  dragging the chart up or down slides the axis to whatever level matters.
+  (On a touchscreen that means a finger moving up or down on a zoomed chart
+  slides the axis instead of scrolling the page; touch outside the chart to
+  scroll.) "−" steps back out, and "Fit", or a double-click on the chart,
+  shows everything again. The level chosen is kept when the range or the
+  stretch of time changes.
 
 To try the page without a sensor:
 

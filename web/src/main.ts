@@ -642,6 +642,7 @@ chart.onZoomChange = ({ zoomed, canZoomIn }) => {
   $<HTMLButtonElement>('y-out').disabled = !zoomed;
   $<HTMLButtonElement>('y-fit').disabled = !zoomed;
   $('yzoom').dataset.zoomed = String(zoomed);
+  $('chart').dataset.zoomed = String(zoomed);
 };
 $('y-in').addEventListener('click', () => chart.zoomIn());
 $('y-out').addEventListener('click', () => chart.zoomOut());
@@ -659,30 +660,44 @@ $('live').addEventListener('click', () => moveView(Infinity));
     const plot = host.querySelector<HTMLElement>('.uplot');
     if (plot) plot.style.transform = px === null ? '' : `translateX(${px}px)`;
   };
-  let drag: { x: number; pointer: number; moved: boolean } | null = null;
+  // A drag follows whichever way it starts: sideways moves through time; up
+  // or down slides a zoomed temperature axis. It is the same for a mouse, a
+  // pen and a finger. While everything is fitted there is nothing to slide,
+  // and a finger moving up or down scrolls the page as anywhere else (the
+  // stylesheet switches that with data-zoomed).
+  let drag: { x: number; y: number; pointer: number; way: 'time' | 'temperature' | 'neither' | null } | null = null;
   host.addEventListener('pointerdown', (event) => {
-    if (event.button === 0 && event.isPrimary) drag = { x: event.clientX, pointer: event.pointerId, moved: false };
+    if (event.button === 0 && event.isPrimary) drag = { x: event.clientX, y: event.clientY, pointer: event.pointerId, way: null };
   });
   host.addEventListener('pointermove', (event) => {
     if (!drag || event.pointerId !== drag.pointer) return;
     const dx = event.clientX - drag.x;
-    if (!drag.moved && Math.abs(dx) < 8) return;
-    if (!drag.moved) {
-      drag.moved = true;
-      host.setPointerCapture(event.pointerId);
-      host.dataset.dragging = 'true';
+    const dy = event.clientY - drag.y;
+    if (drag.way === null) {
+      if (Math.max(Math.abs(dx), Math.abs(dy)) < 8) return;
+      if (Math.abs(dx) >= Math.abs(dy)) drag.way = 'time';
+      else drag.way = chart.zoomState.zoomed ? 'temperature' : 'neither';
+      if (drag.way !== 'neither') {
+        host.setPointerCapture(event.pointerId);
+        host.dataset.dragging = 'true';
+      }
     }
-    slide(dx);
+    if (drag.way === 'time') {
+      slide(dx);
+    } else if (drag.way === 'temperature') {
+      chart.panY(dy);
+      drag.y = event.clientY;
+    }
   });
   const release = (event: PointerEvent): void => {
     if (!drag || event.pointerId !== drag.pointer) return;
     const dx = event.clientX - drag.x;
-    const moved = drag.moved;
+    const way = drag.way;
     drag = null;
     slide(null);
     delete host.dataset.dragging;
     // Dragging the chart to the right brings earlier readings into view.
-    if (moved && event.type === 'pointerup') moveView((-dx / Math.max(1, host.clientWidth)) * RANGE_MS[state.range]!);
+    if (way === 'time' && event.type === 'pointerup') moveView((-dx / Math.max(1, host.clientWidth)) * RANGE_MS[state.range]!);
   };
   host.addEventListener('pointerup', release);
   host.addEventListener('pointercancel', release);
