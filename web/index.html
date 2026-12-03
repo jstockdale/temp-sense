@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>temp-sense</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%232a78d6'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <main class="page">
+      <header class="top">
+        <div class="identity">
+          <h1 id="sensor-name">temp-sense</h1>
+          <select id="sensor-picker" aria-label="Sensor" hidden></select>
+        </div>
+        <div class="top-right">
+          <p class="status" id="status" role="status" data-state="waiting">
+            <span class="status-icon" aria-hidden="true"></span>
+            <span id="status-text">Connecting…</span>
+          </p>
+          <div class="segmented" role="group" aria-label="Temperature unit">
+            <button type="button" data-unit="C" aria-pressed="true">°C</button>
+            <button type="button" data-unit="F" aria-pressed="false">°F</button>
+          </div>
+        </div>
+      </header>
+
+      <section class="tiles" aria-label="Current readings">
+        <div class="tile tile-hero">
+          <p class="tile-label"><span class="key key-object" aria-hidden="true"></span>Object</p>
+          <p class="tile-value" id="object-value">–</p>
+          <p class="tile-note" id="object-note">What the sensor is pointed at</p>
+        </div>
+        <div class="tile">
+          <p class="tile-label"><span class="key key-ambient" aria-hidden="true"></span>Ambient</p>
+          <p class="tile-value" id="ambient-value">–</p>
+          <p class="tile-note">The sensor's own temperature</p>
+        </div>
+        <div class="tile">
+          <p class="tile-label">Last reading</p>
+          <p class="tile-value tile-value-small" id="age-value">–</p>
+          <p class="tile-note" id="link-note">&nbsp;</p>
+        </div>
+      </section>
+
+      <div class="filters">
+        <div class="segmented" id="ranges" role="group" aria-label="Time range">
+          <button type="button" data-range="1h" aria-pressed="false">1 hour</button>
+          <button type="button" data-range="6h" aria-pressed="false">6 hours</button>
+          <button type="button" data-range="24h" aria-pressed="true">24 hours</button>
+          <button type="button" data-range="7d" aria-pressed="false">7 days</button>
+          <button type="button" data-range="30d" aria-pressed="false">30 days</button>
+        </div>
+      </div>
+
+      <section class="card" aria-labelledby="chart-title">
+        <div class="card-head">
+          <div>
+            <h2 id="chart-title">Temperature</h2>
+            <p class="card-sub" id="chart-sub">&nbsp;</p>
+          </div>
+          <ul class="legend" aria-label="Series">
+            <li><span class="key key-object" aria-hidden="true"></span>Object</li>
+            <li><span class="key key-ambient" aria-hidden="true"></span>Ambient</li>
+          </ul>
+        </div>
+        <div class="chart-wrap">
+          <div id="chart" class="chart" role="img" aria-label="Line chart of object and ambient temperature over the selected time range. The same numbers are in the data table below."></div>
+          <div id="tooltip" class="tooltip" hidden></div>
+          <p id="chart-empty" class="chart-empty" hidden>No readings in this time range.</p>
+        </div>
+        <dl class="stats" id="stats" aria-label="Object temperature over the selected range"></dl>
+      </section>
+
+      <details class="card table-card">
+        <summary>Data table</summary>
+        <p class="card-sub" id="table-note"></p>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Time</th>
+                <th scope="col" class="num">Object</th>
+                <th scope="col" class="num">Object low</th>
+                <th scope="col" class="num">Object high</th>
+                <th scope="col" class="num">Ambient</th>
+                <th scope="col" class="num">Readings</th>
+              </tr>
+            </thead>
+            <tbody id="table-body"></tbody>
+          </table>
+        </div>
+      </details>
+
+      <footer class="foot">
+        <a id="csv-link" href="/api/export.csv">Download readings (CSV)</a>
+        <a href="/api/current">/api/current</a>
+        <a href="/api/sensors">/api/sensors</a>
+        <a id="history-link" href="/api/history">/api/history</a>
+        <a href="/metrics">/metrics</a>
+      </footer>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

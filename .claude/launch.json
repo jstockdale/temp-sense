@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "temp-sense",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["start"],
+      "port": 8080
+    },
+    {
+      "name": "temp-sense-sim",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "sim"],
+      "port": 8081
+    }
+  ]
+}
