@@ -1,16 +1,24 @@
-// The temp-sense page: current readings pushed live from the hub, and a
-// history chart for a chosen time range.
+// The temp-sense page. Three views of the same live data:
+//
+//   overview   every sensor as a card (the home view once there are two or more)
+//   sensor     one sensor: its mode, current readings and history
+//   focus      one sensor filling the screen, to read from across the room
+//
+// The address after the # picks the view: "#/" is home, "#/s/<id>" a sensor,
+// "#/s/<id>/focus" its full-screen view.
 
-import { fetchHistory, fetchSensors, type HistoryJson, type ReadingJson, type SensorJson } from './api.js';
-import { formatTime, gapThreshold, HistoryChart, toChartData } from './chart.js';
-import { formatAge, formatBucket, formatTemperature, type Unit } from './units.js';
+import {
+  fetchEvents, fetchHistory, fetchModes, fetchSensors, saveSettings, sendCommand,
+  type EventJson, type HistoryJson, type ReadingJson, type SensorJson,
+} from './api.js';
+import { formatTime, gapThreshold, HistoryChart, toChartData, type Marker } from './chart.js';
+import { ModePanel, type Action, type PanelHost } from './mode-panel.js';
+import { chime, setSound, soundOn } from './sound.js';
+import { formatAge, formatBucket, formatClock, formatSpan, formatTemperature, parseSteep, type Unit } from './units.js';
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 
 const RANGES = ['1h', '6h', '24h', '7d', '30d'];
-const RANGE_MS: Record<string, number> = {
-  '1h': 3_600_000, '6h': 21_600_000, '24h': 86_400_000, '7d': 604_800_000, '30d': 2_592_000_000,
-};
 const TABLE_ROWS = 500;
 
 // What a failed read reported by the sensor means, in plain words.
@@ -19,6 +27,11 @@ const FAULTS: Record<string, string> = {
   short_read: 'the infrared sensor sent an incomplete answer',
   bad_checksum: 'readings from the infrared sensor are arriving corrupted (check the wiring)',
   sensor_flag: 'the infrared sensor reports an internal error',
+};
+
+// Which mode events are drawn on the chart, and what they are called there.
+const MARKER_LABELS: Record<string, string> = {
+  heating: 'Lit', boil: 'Boil', burner_off: 'Off', pour: 'Pour', press_due: 'Press',
 };
 
 function stored<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
@@ -38,102 +51,233 @@ function remember(key: string, value: string): void {
   }
 }
 
+type Route = { view: 'home' } | { view: 'sensor' | 'focus'; id: string };
+
 const state = {
   sensors: new Map<string, SensorJson>(),
   /** performance.now() when each sensor's newest reading reached this page, less its age then. */
   readingAt: new Map<string, number>(),
-  selected: null as string | null,
+  /** The hub's clock minus this device's, so countdowns agree with the hub. */
+  clockOffset: 0,
   unit: stored<Unit>('temp-sense.unit', ['C', 'F'], 'C'),
   range: stored('temp-sense.range', RANGES, '24h'),
   history: null as HistoryJson | null,
+  events: [] as EventJson[],
+  cycles: [] as EventJson[],
   connected: false,
+  /** The last mode state seen for each sensor, to notice "press now" arriving. */
+  lastState: new Map<string, string>(),
+  lastChime: 0,
 };
 
-const chart = new HistoryChart($('chart'), $('tooltip'));
-let historyRequest: AbortController | null = null;
-let historyTimer: number | undefined;
+const hubNow = (): number => Date.now() + state.clockOffset;
 
-function selectedSensor(): SensorJson | null {
-  return state.selected ? (state.sensors.get(state.selected) ?? null) : null;
+// ----------------------------------------------------------------- route
+
+function parseRoute(): Route {
+  const match = /^#\/s\/([^/]+)(\/focus)?$/.exec(location.hash);
+  if (!match) return { view: 'home' };
+  return { view: match[2] ? 'focus' : 'sensor', id: decodeURIComponent(match[1]!).toUpperCase() };
+}
+
+/** The view to show. With a single sensor, home is that sensor's page. */
+function route(): Route {
+  const asked = parseRoute();
+  if (asked.view !== 'home' && state.sensors.has(asked.id)) return asked;
+  if (state.sensors.size === 1) return { view: 'sensor', id: [...state.sensors.keys()][0]! };
+  return { view: 'home' };
+}
+
+const sensorHref = (id: string, focus = false): string => `#/s/${encodeURIComponent(id)}${focus ? '/focus' : ''}`;
+
+function shownSensor(): SensorJson | null {
+  const current = route();
+  return current.view === 'home' ? null : (state.sensors.get(current.id) ?? null);
+}
+
+// ---------------------------------------------------------------- shared
+
+const panelHost: PanelHost = {
+  soundOn,
+  act(sensorId: string, action: Action): void {
+    if (action === 'sound') {
+      void setSound(!soundOn()).then(render);
+      return;
+    }
+    sendCommand(sensorId, action)
+      .then(noteSensor)
+      .then(render)
+      .catch((error: unknown) => window.alert(`That did not go through: ${(error as Error).message}`));
+  },
+};
+
+function whereLine(sensor: SensorJson): string {
+  const parts: string[] = [];
+  if (sensor.location) parts.push(sensor.location);
+  if (sensor.watching) parts.push(`watching ${sensor.watching}`);
+  return parts.join(' · ');
+}
+
+function statusOf(sensor: SensorJson | null): { state: string; text: string } {
+  if (!state.connected) return { state: 'offline', text: 'No connection to the hub. Retrying…' };
+  if (!sensor) return { state: 'waiting', text: 'Waiting for a sensor…' };
+  if (sensor.fault) return { state: 'fault', text: `Sensor fault: ${FAULTS[sensor.fault.error] ?? sensor.fault.error}` };
+  if (sensor.online) return { state: 'online', text: 'Online' };
+  if (!sensor.latest) return { state: 'offline', text: 'Offline' };
+  return { state: 'offline', text: `Offline since ${formatTime(sensor.latest.time_ms, hubNow() - sensor.latest.time_ms)}` };
+}
+
+function setStatus(node: HTMLElement, text: HTMLElement, sensor: SensorJson | null): void {
+  const status = statusOf(sensor);
+  node.dataset.state = status.state;
+  text.textContent = status.text;
+}
+
+function ageOf(sensor: SensorJson): string {
+  const at = state.readingAt.get(sensor.id);
+  return at === undefined ? '–' : formatAge((performance.now() - at) / 1000);
 }
 
 function noteSensor(sensor: SensorJson): void {
   state.sensors.set(sensor.id, sensor);
+  state.clockOffset = sensor.now_ms - Date.now();
   if (sensor.age_s !== null) state.readingAt.set(sensor.id, performance.now() - sensor.age_s * 1000);
-  if (!state.selected || !state.sensors.has(state.selected)) {
-    // The sensor chosen last time on this device, else whichever reported most recently.
-    const newest = [...state.sensors.values()].sort(
-      (a, b) => (b.latest?.time_ms ?? 0) - (a.latest?.time_ms ?? 0),
-    )[0]!;
-    select(stored('temp-sense.sensor', [...state.sensors.keys()], newest.id));
+
+  // "Press now" has just arrived: say so out loud.
+  const now = sensor.mode?.state ?? '';
+  const before = state.lastState.get(sensor.id);
+  state.lastState.set(sensor.id, now);
+  if (now === 'press' && before !== undefined && before !== 'press') ring();
+  // A step in the cycle just happened: fetch its marker for the chart.
+  if (before !== undefined && before !== now && sensor.id === shownSensor()?.id) void loadHistory();
+}
+
+function ring(): void {
+  state.lastChime = Date.now();
+  chime();
+}
+
+function make<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+// -------------------------------------------------------------- overview
+
+interface Card {
+  root: HTMLAnchorElement;
+  name: HTMLElement;
+  where: HTMLElement;
+  status: HTMLElement;
+  statusText: HTMLElement;
+  panelNode: HTMLElement;
+  panel: ModePanel;
+  object: HTMLElement;
+  ambient: HTMLElement;
+  age: HTMLElement;
+}
+const cards = new Map<string, Card>();
+
+function buildCard(sensor: SensorJson): Card {
+  const root = make('a', 'card sensor-card');
+  root.href = sensorHref(sensor.id);
+  const head = make('div', 'sensor-card-head');
+  const titles = make('div', '');
+  const name = make('h2', '');
+  const where = make('p', 'where');
+  titles.append(name, where);
+  const status = make('p', 'status');
+  const statusText = make('span', '');
+  status.append(make('span', 'status-icon'), statusText);
+  head.append(titles, status);
+
+  const panelNode = make('div', 'mode-panel mode-panel-card');
+  const temps = make('p', 'sensor-card-temps');
+  const object = make('strong', '');
+  const ambient = make('strong', '');
+  const age = make('span', 'sensor-card-age');
+  const objectPart = make('span', 'sensor-card-temp');
+  objectPart.append(make('span', 'key key-object'), object, ' object');
+  const ambientPart = make('span', 'sensor-card-temp');
+  ambientPart.append(make('span', 'key key-ambient'), ambient, ' ambient');
+  temps.append(objectPart, ambientPart, age);
+
+  root.append(head, panelNode, temps);
+  $('cards').append(root);
+  return { root, name, where, status, statusText, panelNode, panel: new ModePanel(panelNode, 'card', panelHost), object, ambient, age };
+}
+
+function renderOverview(): void {
+  for (const [id, card] of cards) {
+    if (!state.sensors.has(id)) {
+      card.root.remove();
+      cards.delete(id);
+    }
   }
-  renderPicker();
+  for (const sensor of state.sensors.values()) {
+    let card = cards.get(sensor.id);
+    if (!card) {
+      card = buildCard(sensor);
+      cards.set(sensor.id, card);
+    }
+    card.name.textContent = sensor.name;
+    card.where.textContent = whereLine(sensor) || ' ';
+    setStatus(card.status, card.statusText, sensor);
+    card.root.dataset.state = sensor.mode?.state ?? '';
+    card.panelNode.hidden = sensor.mode === null;
+    card.panel.update(sensor, hubNow());
+    // With no mode, the temperature is what the card is for, so it is shown large.
+    card.root.classList.toggle('sensor-card-plain', sensor.mode === null);
+    card.object.textContent = formatTemperature(sensor.latest?.object_c, state.unit);
+    card.ambient.textContent = formatTemperature(sensor.latest?.ambient_c, state.unit);
+    card.age.textContent = ageOf(sensor);
+  }
 }
 
-function select(sensorId: string): void {
-  if (state.selected === sensorId) return;
-  state.selected = sensorId;
-  state.history = null;
-  renderCurrent();
-  void loadHistory();
-}
+// ---------------------------------------------------------------- sensor
 
-// ---------------------------------------------------------------- render
+const chart = new HistoryChart($('chart'), $('tooltip'));
+const pagePanel = new ModePanel($('mode-panel'), 'page', panelHost);
+let historyRequest: AbortController | null = null;
+let historyTimer: number | undefined;
+let historyFor = '';
 
-function renderPicker(): void {
-  const picker = $<HTMLSelectElement>('sensor-picker');
-  picker.hidden = state.sensors.size < 2;
-  picker.replaceChildren(
-    ...[...state.sensors.values()].map((sensor) => {
-      const option = document.createElement('option');
-      option.value = sensor.id;
-      option.textContent = sensor.name;
-      option.selected = sensor.id === state.selected;
-      return option;
-    }),
-  );
-}
-
-function renderCurrent(): void {
-  const sensor = selectedSensor();
+function renderSensor(sensor: SensorJson | null): void {
   const latest = sensor?.latest ?? null;
+  $('back-link').hidden = state.sensors.size < 2;
   $('sensor-name').textContent = sensor?.name ?? 'temp-sense';
-  document.title = latest
-    ? `${formatTemperature(latest.object_c, state.unit)} · ${sensor!.name}`
-    : (sensor?.name ?? 'temp-sense');
+  const where = sensor ? whereLine(sensor) : '';
+  $('sensor-where').textContent = where;
+  $('sensor-where').hidden = where === '';
+  setStatus($('status'), $('status-text'), sensor);
+
+  const select = $<HTMLSelectElement>('mode-select');
+  select.disabled = sensor === null;
+  if (document.activeElement !== select) select.value = sensor?.mode?.id ?? '';
+  $<HTMLButtonElement>('edit-button').disabled = sensor === null;
+
+  $('mode-panel').hidden = !sensor?.mode;
+  if (sensor) pagePanel.update(sensor, hubNow());
+
   $('object-value').textContent = formatTemperature(latest?.object_c, state.unit);
   $('ambient-value').textContent = formatTemperature(latest?.ambient_c, state.unit);
-  renderStatus();
-  renderAge();
-}
+  $('object-note').textContent = sensor?.watching ?? 'What the sensor is pointed at';
+  renderAge(sensor);
+  if (sensor) $<HTMLAnchorElement>('focus-link').href = sensorHref(sensor.id, true);
 
-function renderStatus(): void {
-  const sensor = selectedSensor();
-  const status = $('status');
-  let stateName = 'waiting';
-  let text = 'Waiting for a sensor…';
-  if (!state.connected) {
-    text = 'No connection to the hub. Retrying…';
-    stateName = 'offline';
-  } else if (sensor?.fault) {
-    stateName = 'fault';
-    text = `Sensor fault: ${FAULTS[sensor.fault.error] ?? sensor.fault.error}`;
-  } else if (sensor?.online) {
-    stateName = 'online';
-    text = 'Online';
-  } else if (sensor) {
-    stateName = 'offline';
-    text = sensor.latest ? `Offline since ${formatTime(sensor.latest.time_ms, Date.now() - sensor.latest.time_ms)}` : 'Offline';
+  if (sensor && historyFor !== sensor.id) {
+    historyFor = sensor.id;
+    state.history = null;
+    state.events = [];
+    state.cycles = [];
+    void loadHistory();
   }
-  status.dataset.state = stateName;
-  $('status-text').textContent = text;
 }
 
-function renderAge(): void {
-  const sensor = selectedSensor();
-  const at = sensor ? state.readingAt.get(sensor.id) : undefined;
-  $('age-value').textContent = at === undefined ? '–' : formatAge((performance.now() - at) / 1000);
-
+function renderAge(sensor: SensorJson | null): void {
+  $('age-value').textContent = sensor ? ageOf(sensor) : '–';
   // Which links delivered something within half a minute of the newest reading.
   const parts: string[] = [];
   if (sensor?.latest) {
@@ -148,7 +292,7 @@ function renderAge(): void {
   $('link-note').textContent = parts.length > 0 ? `Via ${parts.join(' and ')}` : ' ';
 }
 
-function renderRangeButtons(): void {
+function renderControls(): void {
   for (const button of document.querySelectorAll<HTMLButtonElement>('#ranges button')) {
     button.setAttribute('aria-pressed', String(button.dataset.range === state.range));
   }
@@ -159,13 +303,16 @@ function renderRangeButtons(): void {
 
 function renderHistory(): void {
   const history = state.history;
-  const sensor = selectedSensor();
-  if (!history || !sensor) return;
+  const sensor = shownSensor();
+  if (!history || !sensor || history.sensor_id !== sensor.id) return;
   const span = history.to_ms - history.from_ms;
   const empty = history.time_ms.length === 0;
   $('chart-empty').hidden = !empty;
 
-  chart.set(toChartData(history, state.unit, gapThreshold(history, sensor.period_ms)), state.unit);
+  const markers: Marker[] = state.events
+    .filter((event) => event.type in MARKER_LABELS)
+    .map((event) => ({ time: event.time_ms, label: MARKER_LABELS[event.type]! }));
+  chart.set(toChartData(history, state.unit, gapThreshold(history, sensor.period_ms)), state.unit, markers);
 
   const averaged = history.count.some((n) => n > 1);
   $('chart-sub').textContent = empty
@@ -190,11 +337,7 @@ function renderHistory(): void {
     ];
     for (const [label, value] of entries) {
       const group = document.createElement('div');
-      const term = document.createElement('dt');
-      term.textContent = label;
-      const definition = document.createElement('dd');
-      definition.textContent = formatTemperature(value, state.unit);
-      group.append(term, definition);
+      group.append(make('dt', '', label), make('dd', '', formatTemperature(value, state.unit)));
       stats.append(group);
     }
   }
@@ -213,12 +356,7 @@ function renderHistory(): void {
       formatTemperature(history.ambient_c.mean[i], state.unit),
       String(history.count[i]),
     ];
-    cells.forEach((text, column) => {
-      const cell = document.createElement('td');
-      cell.textContent = text;
-      if (column > 0) cell.className = 'num';
-      row.append(cell);
-    });
+    cells.forEach((text, column) => row.append(make('td', column > 0 ? 'num' : '', text)));
     body.append(row);
   }
   const shown = history.time_ms.length - first;
@@ -229,26 +367,61 @@ function renderHistory(): void {
   const query = new URLSearchParams({ sensor: sensor.id, range: state.range });
   $<HTMLAnchorElement>('csv-link').href = `/api/export.csv?${query}`;
   $<HTMLAnchorElement>('history-link').href = `/api/history?${query}`;
+  renderCycles(sensor);
 }
 
-// ------------------------------------------------------------------ data
+/** Past kettle-to-press cycles, with how long each part took. */
+function renderCycles(sensor: SensorJson): void {
+  $('cycles-card').hidden = sensor.mode === null;
+  if (sensor.mode === null) return;
+  const body = $('cycles-body');
+  body.replaceChildren();
+  const span = (from: unknown, to: unknown): string =>
+    typeof from === 'number' && typeof to === 'number' && to >= from ? formatSpan(to - from) : '–';
+  for (const event of [...state.cycles].reverse()) {
+    const d = event.detail;
+    const started = typeof d.heating_at === 'number' ? d.heating_at : typeof d.pour_at === 'number' ? d.pour_at : event.time_ms;
+    const cells = [
+      formatTime(started, 86_400_001),
+      span(d.heating_at, d.boil_at),
+      span(d.boil_at, d.burner_off_at),
+      span(d.burner_off_at, d.pour_at),
+      span(d.pour_at, d.press_at),
+      span(d.heating_at, d.press_at),
+    ];
+    const row = document.createElement('tr');
+    cells.forEach((text, column) => row.append(make('td', column > 0 ? 'num' : '', text)));
+    body.append(row);
+  }
+  $('cycles-note').textContent =
+    state.cycles.length === 0
+      ? 'None in the last 30 days. A cycle is listed once its steep timer has finished.'
+      : 'The last 30 days, newest first. A dash means that step was not seen.';
+}
 
 async function loadHistory(): Promise<void> {
-  const sensorId = state.selected;
-  if (!sensorId) return;
+  const sensor = shownSensor();
+  if (!sensor) return;
   historyRequest?.abort();
   const request = new AbortController();
   historyRequest = request;
   window.clearTimeout(historyTimer);
   // While new data loads the old chart stays up, dimmed: no blank frame.
-  $('chart').dataset.loading = String(state.history === null || state.history.sensor_id !== sensorId);
+  $('chart').dataset.loading = String(state.history === null || state.history.sensor_id !== sensor.id);
   try {
     // About one bucket per 1.5 px of chart. The floor covers a chart that has
     // not been laid out yet (a background tab reports a width of 0).
     const points = Math.max(320, Math.min(900, Math.round($('chart').clientWidth / 1.5)));
-    const history = await fetchHistory(sensorId, state.range, points, request.signal);
+    const none: Promise<EventJson[]> = Promise.resolve([]);
+    const [history, events, month] = await Promise.all([
+      fetchHistory(sensor.id, state.range, points, request.signal),
+      sensor.mode ? fetchEvents(sensor.id, state.range, request.signal) : none,
+      sensor.mode ? fetchEvents(sensor.id, '30d', request.signal) : none,
+    ]);
     if (request.signal.aborted) return;
     state.history = history;
+    state.events = events;
+    state.cycles = month.filter((event) => event.type === 'cycle');
     renderHistory();
     $('chart').dataset.loading = 'false';
   } catch (error) {
@@ -261,24 +434,97 @@ async function loadHistory(): Promise<void> {
   historyTimer = window.setTimeout(() => void loadHistory(), every);
 }
 
+// ----------------------------------------------------------------- focus
+
+const focusPanel = new ModePanel($('focus-panel'), 'focus', panelHost);
+type ScreenLock = { release(): Promise<void> };
+let screenLock: ScreenLock | null = null;
+
+function renderFocus(sensor: SensorJson): void {
+  $('focus-title').textContent = [sensor.name, sensor.location].filter(Boolean).join(' · ');
+  $<HTMLAnchorElement>('focus-exit').href = sensorHref(sensor.id);
+  setStatus($('focus-status'), $('focus-status-text'), sensor);
+  $('focus-panel').hidden = sensor.mode === null;
+  focusPanel.update(sensor, hubNow());
+  const temp = $('focus-temp');
+  // With no mode, the temperature is the whole view; with one, it is a footnote.
+  temp.classList.toggle('focus-temp-hero', sensor.mode === null);
+  temp.textContent =
+    sensor.mode === null
+      ? formatTemperature(sensor.latest?.object_c, state.unit)
+      : `${sensor.watching ?? 'Object'} ${formatTemperature(sensor.latest?.object_c, state.unit)} · ${ageOf(sensor)}`;
+}
+
+/** Keeps the screen on in the focus view, where the browser allows it (secure pages only). */
+function holdScreen(on: boolean): void {
+  const api = (navigator as Navigator & { wakeLock?: { request(type: 'screen'): Promise<ScreenLock> } }).wakeLock;
+  if (on && !screenLock && api) {
+    api.request('screen').then((held) => (screenLock = held)).catch(() => {});
+  } else if (!on && screenLock) {
+    void screenLock.release().catch(() => {});
+    screenLock = null;
+  }
+}
+
+// ---------------------------------------------------------------- render
+
+function render(): void {
+  const current = route();
+  const sensor = current.view === 'home' ? null : (state.sensors.get(current.id) ?? null);
+  // Home with no sensor yet shows the empty sensor page, which says it is waiting.
+  const view = current.view !== 'home' ? current.view : state.sensors.size < 2 ? 'sensor' : 'overview';
+  $('view-overview').hidden = view !== 'overview';
+  $('view-sensor').hidden = view !== 'sensor';
+  $('view-focus').hidden = view !== 'focus';
+  document.body.classList.toggle('focus-mode', view === 'focus');
+  holdScreen(view === 'focus');
+  renderControls();
+
+  if (view === 'overview') renderOverview();
+  else if (view === 'sensor') renderSensor(sensor);
+  else if (sensor) renderFocus(sensor);
+
+  const mode = sensor?.mode;
+  if (sensor && mode?.state === 'press') {
+    document.title = `PRESS NOW · ${sensor.name}`;
+  } else if (sensor && mode?.state === 'steeping' && mode.cycle.press_at_ms !== null) {
+    document.title = `${formatClock((mode.cycle.press_at_ms - hubNow()) / 1000)} to press · ${sensor.name}`;
+  } else if (sensor?.latest) {
+    document.title = `${formatTemperature(sensor.latest.object_c, state.unit)} · ${sensor.name}`;
+  } else {
+    document.title = sensor?.name ?? 'temp-sense';
+  }
+}
+
+/** Once a second: countdowns, ages, and a repeated chime while a press is waiting. */
+function tick(): void {
+  render();
+  const waiting = [...state.sensors.values()].some(
+    (sensor) => sensor.mode?.state === 'press' && hubNow() - (sensor.mode.cycle.press_at_ms ?? 0) < 3 * 60_000,
+  );
+  if (waiting && Date.now() - state.lastChime >= 30_000) ring();
+}
+
+// ------------------------------------------------------------------ data
+
 function onReading(reading: ReadingJson): void {
   const sensor = state.sensors.get(reading.sensor_id);
   if (!sensor) return;
   sensor.latest = reading;
   sensor.online = true;
   state.readingAt.set(sensor.id, performance.now());
-  if (sensor.id === state.selected) renderCurrent();
+  render();
 }
 
 function connect(): void {
   const stream = new EventSource('/api/stream');
   stream.addEventListener('open', () => {
     state.connected = true;
-    renderStatus();
+    render();
   });
   stream.addEventListener('sensor', (event) => {
     noteSensor(JSON.parse((event as MessageEvent<string>).data) as SensorJson);
-    renderCurrent();
+    render();
   });
   stream.addEventListener('reading', (event) => {
     onReading(JSON.parse((event as MessageEvent<string>).data) as ReadingJson);
@@ -286,7 +532,7 @@ function connect(): void {
   // EventSource reconnects by itself; this only updates what the page says.
   stream.addEventListener('error', () => {
     state.connected = false;
-    renderStatus();
+    render();
   });
 }
 
@@ -294,10 +540,10 @@ function connect(): void {
 
 $('ranges').addEventListener('click', (event) => {
   const range = (event.target as HTMLElement).closest<HTMLButtonElement>('button')?.dataset.range;
-  if (!range || range === state.range || !(range in RANGE_MS)) return;
+  if (!range || range === state.range || !RANGES.includes(range)) return;
   state.range = range;
   remember('temp-sense.range', range);
-  renderRangeButtons();
+  render();
   void loadHistory();
 });
 
@@ -305,28 +551,99 @@ for (const button of document.querySelectorAll<HTMLButtonElement>('[data-unit]')
   button.addEventListener('click', () => {
     state.unit = button.dataset.unit === 'F' ? 'F' : 'C';
     remember('temp-sense.unit', state.unit);
-    renderRangeButtons();
-    renderCurrent();
+    render();
     renderHistory();
   });
 }
 
-$<HTMLSelectElement>('sensor-picker').addEventListener('change', (event) => {
-  const id = (event.target as HTMLSelectElement).value;
-  remember('temp-sense.sensor', id);
-  select(id);
+$<HTMLSelectElement>('mode-select').addEventListener('change', (event) => {
+  const sensor = shownSensor();
+  const select = event.target as HTMLSelectElement;
+  if (!sensor) return;
+  saveSettings(sensor.id, { mode: select.value === '' ? null : select.value })
+    .then((saved) => {
+      noteSensor(saved);
+      select.blur();
+      render();
+      void loadHistory();
+    })
+    .catch((error: unknown) => window.alert(`Could not change the mode: ${(error as Error).message}`));
 });
 
-renderRangeButtons();
-renderCurrent();
-window.setInterval(renderAge, 1000);
+// Settings dialog: name, location, what it watches, and the steep time.
+const dialog = $<HTMLDialogElement>('settings-dialog');
+$('edit-button').addEventListener('click', () => {
+  const sensor = shownSensor();
+  if (!sensor) return;
+  $<HTMLInputElement>('field-name').value = sensor.name;
+  $<HTMLInputElement>('field-name').placeholder = sensor.device_name ?? sensor.id;
+  $<HTMLInputElement>('field-location').value = sensor.location ?? '';
+  $<HTMLInputElement>('field-watching').value = sensor.watching ?? '';
+  $('field-steep-row').hidden = sensor.mode === null;
+  $<HTMLInputElement>('field-steep').value = sensor.mode ? formatClock(sensor.mode.steep_seconds) : '';
+  $('settings-error').hidden = true;
+  dialog.showModal();
+});
+$('settings-cancel').addEventListener('click', () => dialog.close());
+$('settings-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const sensor = shownSensor();
+  if (!sensor) return;
+  const fail = (message: string): void => {
+    $('settings-error').textContent = message;
+    $('settings-error').hidden = false;
+  };
+  const name = $<HTMLInputElement>('field-name').value.trim();
+  const patch: Parameters<typeof saveSettings>[1] = {
+    // A name equal to the sensor's own is not an override.
+    name: name === '' || name === sensor.device_name ? null : name,
+    location: $<HTMLInputElement>('field-location').value,
+    watching: $<HTMLInputElement>('field-watching').value,
+  };
+  if (sensor.mode) {
+    const steep = parseSteep($<HTMLInputElement>('field-steep').value);
+    if (steep === null) {
+      fail('Write the steep time as minutes:seconds, such as 3:30.');
+      return;
+    }
+    patch.steep_seconds = steep;
+  }
+  saveSettings(sensor.id, patch)
+    .then((saved) => {
+      noteSensor(saved);
+      dialog.close();
+      render();
+    })
+    .catch((error: unknown) => fail((error as Error).message));
+});
+
+window.addEventListener('hashchange', () => {
+  render();
+  void loadHistory();
+});
+
+render();
+window.setInterval(tick, 1000);
+fetchModes()
+  .then((modes) => {
+    const select = $<HTMLSelectElement>('mode-select');
+    for (const mode of modes) {
+      const option = document.createElement('option');
+      option.value = mode.id;
+      option.textContent = mode.label;
+      option.title = mode.description;
+      select.append(option);
+    }
+    render();
+  })
+  .catch((error: unknown) => console.warn('mode list failed', error));
 // Load the sensor list directly as well, so the page fills in even if the
 // event stream is slow to open.
 fetchSensors()
   .then((sensors) => {
     state.connected = true;
     sensors.forEach(noteSensor);
-    renderCurrent();
+    render();
   })
   .catch((error: unknown) => console.warn('sensor list failed', error));
 connect();

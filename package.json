@@ -15,6 +15,7 @@
     "dev": "tsx watch hub/src/main.ts",
     "dev:web": "vite",
     "sim": "TEMP_SENSE_SIM=1 TEMP_SENSE_PORT=8081 TEMP_SENSE_BLE=off TEMP_SENSE_SERIAL=off tsx hub/src/main.ts",
+    "sim:kettle": "TEMP_SENSE_SIM=kettle TEMP_SENSE_PORT=8082 TEMP_SENSE_BLE=off TEMP_SENSE_SERIAL=off tsx hub/src/main.ts",
     "typecheck": "tsc -p hub/tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit && tsc -p test/tsconfig.json --noEmit",
     "test": "vitest run",
     "test:firmware": "firmware/test/run.sh"

@@ -6,12 +6,15 @@ import type { ServerResponse } from 'node:http';
 import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import type { Ingest, SensorState } from './ingest.js';
-import type { Store } from './store.js';
+import type { CoffeeCycle, CoffeeView } from './modes/coffee.js';
+import { MODES, type ModeManager, type SettingsPatch } from './modes/manager.js';
+import type { SensorSettings, Store } from './store.js';
 import type { Reading } from './types.js';
 
 export interface ServerDeps {
   ingest: Ingest;
   store: Store;
+  modes: ModeManager;
   webDir: string | null;
   now?: () => number;
 }
@@ -48,12 +51,51 @@ export function readingJson(reading: Reading): Record<string, unknown> {
   };
 }
 
-export function sensorJson(sensor: SensorState, online: boolean, now: number): Record<string, unknown> {
+function cycleJson(cycle: CoffeeCycle): Record<string, unknown> {
+  return {
+    heating_at_ms: cycle.heatingAt,
+    boil_at_ms: cycle.boilAt,
+    burner_off_at_ms: cycle.burnerOffAt,
+    pour_at_ms: cycle.pourAt,
+    pour_manual: cycle.pourManual,
+    press_at_ms: cycle.pressAt,
+    ended_at_ms: cycle.endedAt,
+  };
+}
+
+/** A mode's state for clients. Times are milliseconds since the epoch on the hub's clock. */
+export function modeJson(view: CoffeeView | null): Record<string, unknown> | null {
+  if (!view) return null;
+  return {
+    id: view.mode,
+    state: view.state,
+    since_ms: view.since,
+    boil_eta_ms: view.boilEta === null ? null : Math.round(view.boilEta),
+    progress: view.progress === null ? null : round(view.progress, 3),
+    kettle_away: view.kettleAway,
+    steep_seconds: view.steepSeconds,
+    plateau_c: view.plateauC,
+    cycle: cycleJson(view.cycle),
+    last_cycle: view.lastCycle ? cycleJson(view.lastCycle) : null,
+  };
+}
+
+export interface SensorExtras {
+  settings: SensorSettings;
+  mode: CoffeeView | null;
+}
+
+export function sensorJson(sensor: SensorState, online: boolean, now: number, extras?: SensorExtras): Record<string, unknown> {
   const heard: Record<string, string> = {};
   for (const [source, at] of Object.entries(sensor.heard)) heard[source] = new Date(at).toISOString();
   return {
     id: sensor.id,
-    name: sensor.name ?? sensor.id,
+    // The name chosen on the page, else the one the sensor broadcasts.
+    name: extras?.settings.name ?? sensor.name ?? sensor.id,
+    device_name: sensor.name,
+    location: extras?.settings.location ?? null,
+    watching: extras?.settings.watching ?? null,
+    mode: modeJson(extras?.mode ?? null),
     online,
     age_s: sensor.latest ? round((now - sensor.latest.time) / 1000, 1) : null,
     latest: sensor.latest ? readingJson(sensor.latest) : null,
@@ -64,13 +106,16 @@ export function sensorJson(sensor: SensorState, online: boolean, now: number): R
     period_ms: sensor.periodMs,
     emissivity: sensor.emissivity,
     first_seen: new Date(sensor.firstSeen).toISOString(),
+    // The hub's clock when this was written, so a page can count down
+    // correctly even if its own clock is off.
+    now_ms: now,
   };
 }
 
 type Query = Record<string, string | undefined>;
 
 export function buildServer(deps: ServerDeps): FastifyInstance {
-  const { ingest, store } = deps;
+  const { ingest, store, modes } = deps;
   const now = deps.now ?? Date.now;
   const app = Fastify({ logger: false });
   const streams = new Set<ServerResponse>();
@@ -81,6 +126,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       reply.header('access-control-allow-origin', '*');
     }
   });
+
+  const full = (sensor: SensorState, at: number): Record<string, unknown> =>
+    sensorJson(sensor, ingest.isOnline(sensor, at), at, { settings: modes.settings(sensor.id), mode: modes.view(sensor.id, at) });
 
   /** The sensor a request means: the one named, or the only one there is. */
   function pickSensor(query: Query, reply: FastifyReply): SensorState | null {
@@ -127,7 +175,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   app.get('/api/sensors', async () => {
     const at = now();
-    return ingest.sensors().map((sensor) => sensorJson(sensor, ingest.isOnline(sensor, at), at));
+    return ingest.sensors().map((sensor) => full(sensor, at));
   });
 
   // The newest reading as one flat object: the easy thing to poll.
@@ -136,9 +184,20 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (!sensor) return reply;
     const at = now();
     const latest = sensor.latest;
+    const settings = modes.settings(sensor.id);
+    const mode = modes.view(sensor.id, at);
+    const pressAt = mode?.cycle.pressAt ?? null;
     return {
       sensor_id: sensor.id,
-      name: sensor.name ?? sensor.id,
+      name: settings.name ?? sensor.name ?? sensor.id,
+      location: settings.location,
+      watching: settings.watching,
+      mode: mode?.mode ?? null,
+      mode_state: mode?.state ?? null,
+      // Seconds until the steep timer runs out; negative once it has.
+      seconds_to_press: mode && pressAt !== null && (mode.state === 'steeping' || mode.state === 'press')
+        ? Math.round((pressAt - at) / 1000)
+        : null,
       online: ingest.isOnline(sensor, at),
       age_s: latest ? round((at - latest.time) / 1000, 1) : null,
       time: latest ? new Date(latest.time).toISOString() : null,
@@ -148,6 +207,63 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       rssi: sensor.rssi,
       fault: sensor.fault?.error ?? null,
     };
+  });
+
+  app.get('/api/modes', async () => MODES);
+
+  // The two routes that change something. They only accept JSON, which a web
+  // page on another site cannot send here without the browser asking first,
+  // and that request is not answered.
+  const jsonOnly = (request: { headers: Record<string, unknown> }, reply: FastifyReply): boolean => {
+    if (String(request.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) return true;
+    void reply.code(415).send({ error: 'send JSON with Content-Type: application/json' });
+    return false;
+  };
+
+  app.put('/api/sensors/:id/settings', async (request, reply) => {
+    if (!jsonOnly(request, reply)) return reply;
+    const id = (request.params as { id: string }).id.toUpperCase();
+    const sensor = ingest.sensor(id);
+    if (!sensor) return reply.code(404).send({ error: `no sensor with id ${id}` });
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const patch: SettingsPatch = {};
+    for (const key of ['name', 'location', 'watching', 'mode'] as const) {
+      if (key in body) patch[key] = body[key] as string | null;
+    }
+    if ('steep_seconds' in body) patch.steepSeconds = Number(body.steep_seconds);
+    try {
+      modes.update(id, patch);
+    } catch (error) {
+      return reply.code(400).send({ error: (error as Error).message });
+    }
+    return full(ingest.sensor(id)!, now());
+  });
+
+  app.post('/api/sensors/:id/command', async (request, reply) => {
+    if (!jsonOnly(request, reply)) return reply;
+    const id = (request.params as { id: string }).id.toUpperCase();
+    const sensor = ingest.sensor(id);
+    if (!sensor) return reply.code(404).send({ error: `no sensor with id ${id}` });
+    const action = (request.body as { action?: unknown } | undefined)?.action;
+    if (action !== 'pour' && action !== 'done' && action !== 'reset') {
+      return reply.code(400).send({ error: 'action must be "pour", "done" or "reset"' });
+    }
+    if (!modes.command(id, action)) return reply.code(409).send({ error: 'this sensor has no mode switched on' });
+    return full(sensor, now());
+  });
+
+  app.get('/api/sensors/:id/events', async (request, reply) => {
+    const id = (request.params as { id: string }).id.toUpperCase();
+    if (!ingest.sensor(id)) return reply.code(404).send({ error: `no sensor with id ${id}` });
+    const span = pickSpan(request.query as Query, reply, '24h');
+    if (!span) return reply;
+    return store.events(id, span.from, span.to).map((event) => ({
+      time: new Date(event.time).toISOString(),
+      time_ms: event.time,
+      type: event.type,
+      manual: event.manual,
+      detail: event.detail,
+    }));
   });
 
   app.get('/api/history', async (request, reply) => {
@@ -212,7 +328,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     });
     const at = now();
     for (const sensor of ingest.sensors()) {
-      response.write(`event: sensor\ndata: ${JSON.stringify(sensorJson(sensor, ingest.isOnline(sensor, at), at))}\n\n`);
+      response.write(`event: sensor\ndata: ${JSON.stringify(full(sensor, at))}\n\n`);
     }
     streams.add(response);
     request.raw.on('close', () => streams.delete(response));
@@ -223,10 +339,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     for (const response of streams) response.write(frame);
   }
   const onReading = (reading: Reading): void => broadcast('reading', readingJson(reading));
-  const onSensor = (sensor: SensorState): void => {
-    const at = now();
-    broadcast('sensor', sensorJson(sensor, ingest.isOnline(sensor, at), at));
+  const onSensor = (sensor: SensorState): void => broadcast('sensor', full(sensor, now()));
+  // A mode changed with no reading behind it: a timer ran out, a button, a setting.
+  const onModeChange = (sensorId: string): void => {
+    const sensor = ingest.sensor(sensorId);
+    if (sensor) broadcast('sensor', full(sensor, now()));
   };
+  modes.on('change', onModeChange);
   ingest.on('reading', onReading);
   ingest.on('sensor', onSensor);
   // Nothing happens when a sensor goes quiet, so look for that on a timer and
@@ -237,7 +356,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     for (const sensor of ingest.sensors()) {
       const online = ingest.isOnline(sensor, at);
       if (wasOnline.has(sensor.id) && wasOnline.get(sensor.id) !== online) {
-        broadcast('sensor', sensorJson(sensor, online, at));
+        broadcast('sensor', full(sensor, at));
       }
       wasOnline.set(sensor.id, online);
     }
@@ -254,6 +373,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     clearInterval(onlineCheck);
     ingest.off('reading', onReading);
     ingest.off('sensor', onSensor);
+    modes.off('change', onModeChange);
     for (const response of streams) response.end();
     streams.clear();
   });

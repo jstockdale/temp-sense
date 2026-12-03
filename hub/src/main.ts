@@ -7,11 +7,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from './config.js';
 import { Ingest } from './ingest.js';
+import { ModeManager } from './modes/manager.js';
 import { MqttBridge } from './mqtt.js';
 import { buildServer } from './server.js';
 import { BleSource } from './sources/ble.js';
 import { SerialSource } from './sources/serial.js';
-import { SimSource, simulatedHistory, SIM_SENSOR_ID } from './sources/sim.js';
+import {
+  KETTLE_SENSOR_ID, KettleReplaySource, loadRecording, recordingAsHistory, SimSource, simulatedHistory, SIM_SENSOR_ID,
+} from './sources/sim.js';
 import { Store } from './store.js';
 import type { ReadingSource, SourceHandlers } from './types.js';
 
@@ -34,11 +37,29 @@ async function main(): Promise<void> {
   const store = new Store(path.join(config.dataDir, 'temp-sense.sqlite'), config.rawRetentionDays);
   log(`history: ${path.join(config.dataDir, 'temp-sense.sqlite')}`);
 
-  if (config.sim && store.latest(SIM_SENSOR_ID) === null) {
+  if (config.sim === 'mug' && store.latest(SIM_SENSOR_ID) === null) {
     // Give a fresh simulator a week of past so the charts are not empty.
     const now = Date.now();
     store.insertAll(simulatedHistory(now - 7 * 24 * HOUR, now, 5000));
     log('simulator: wrote a week of made-up history');
+  }
+
+  // Kettle replay: one whole run two hours ago (so the mode has seen this
+  // kettle boil), and a second one in progress now.
+  let kettleReplay: { samples: ReturnType<typeof loadRecording>; startAt: number } | null = null;
+  if (config.sim === 'kettle') {
+    const samples = loadRecording(path.resolve('test/fixtures/kettle-gas-1.csv'));
+    const now = Date.now();
+    const startAt = now - config.simSkipSeconds * 1000;
+    if (store.latest(KETTLE_SENSOR_ID) === null) {
+      store.insertAll(recordingAsHistory(samples, startAt - 2 * HOUR, now));
+      const settings = store.settings(KETTLE_SENSOR_ID);
+      store.saveSettings(KETTLE_SENSOR_ID, {
+        ...settings, location: 'Kitchen, above the stove', watching: 'Gas kettle', mode: 'coffee',
+      });
+    }
+    store.insertAll(recordingAsHistory(samples, startAt, now));
+    kettleReplay = { samples, startAt };
   }
 
   const pruned = store.prune();
@@ -48,6 +69,8 @@ async function main(): Promise<void> {
   // 60 s is under the 256 samples it takes the 8-bit Bluetooth counter to
   // repeat for any sample period of 250 ms or more.
   const ingest = new Ingest(store, { dedupWindowMs: 60_000, staleAfterMs: config.staleAfterMs });
+  const modes = new ModeManager(store, ingest);
+  modes.start();
   const firstReadingLogged = new Set<string>();
   const handlers: SourceHandlers = {
     reading: (reading) => {
@@ -68,7 +91,10 @@ async function main(): Promise<void> {
   };
 
   const sources: ReadingSource[] = [];
-  if (config.sim) sources.push(new SimSource(handlers));
+  // The kettle replay brings the made-up mug along, so there are two sensors
+  // to look at: one in a mode and one plain.
+  if (config.sim !== 'off') sources.push(new SimSource(handlers));
+  if (kettleReplay) sources.push(new KettleReplaySource(handlers, kettleReplay.samples, kettleReplay.startAt));
   if (config.ble.enabled) sources.push(new BleSource(handlers, config.ble.adapter, config.ble.rescanMs));
   if (config.serial !== 'off') sources.push(new SerialSource(handlers, config.serial));
   if (sources.length === 0) log('warning: every source is switched off; the hub will only serve stored history');
@@ -77,7 +103,7 @@ async function main(): Promise<void> {
   const mqtt = config.mqtt ? new MqttBridge(ingest, { ...config.mqtt, log }) : null;
   mqtt?.start();
 
-  const app = buildServer({ ingest, store, webDir: config.webDir });
+  const app = buildServer({ ingest, store, modes, webDir: config.webDir });
   await app.listen({ host: config.host, port: config.port });
   log(`http: listening on http://${config.host === '0.0.0.0' ? 'localhost' : config.host}:${config.port}/`);
 
@@ -87,6 +113,7 @@ async function main(): Promise<void> {
     closing = true;
     log(`${signal}: shutting down`);
     clearInterval(pruneTimer);
+    modes.stop();
     await Promise.allSettled(sources.map((source) => source.stop()));
     await mqtt?.stop().catch(() => {});
     await app.close();

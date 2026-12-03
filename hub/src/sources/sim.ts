@@ -2,6 +2,7 @@
 // It models a mug on a desk: the room drifts through the day, and now and
 // then a hot drink is put down in front of the sensor and cools off.
 
+import fs from 'node:fs';
 import type { Reading, ReadingSource, SourceHandlers } from '../types.js';
 
 export const SIM_SENSOR_ID = '00:51:4D:00:00:01';
@@ -63,5 +64,76 @@ export class SimSource implements ReadingSource {
   async stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+  }
+}
+
+// ------------------------------------------------------------- kettle replay
+
+export const KETTLE_SENSOR_ID = '00:51:4D:00:00:02';
+
+/** One reading of a recorded run, as milliseconds after its first reading. */
+export interface RecordedSample {
+  offset: number;
+  objectC: number;
+}
+
+/** Reads a recording saved as "time_ms,object_c" lines under a header. */
+export function loadRecording(file: string): RecordedSample[] {
+  const rows = fs
+    .readFileSync(file, 'utf8')
+    .trim()
+    .split('\n')
+    .slice(1)
+    .map((line) => line.split(',').map(Number) as [number, number]);
+  const first = rows[0]?.[0] ?? 0;
+  return rows.map(([time, objectC]) => ({ offset: time - first, objectC }));
+}
+
+/** The recording as stored readings, with its first reading placed at `startAt`, up to `until`. */
+export function recordingAsHistory(samples: RecordedSample[], startAt: number, until: number): Reading[] {
+  return samples
+    .filter((sample) => startAt + sample.offset < until)
+    .map((sample, seq) => ({
+      sensorId: KETTLE_SENSOR_ID, seq, objectC: sample.objectC, ambientC: 25, source: 'sim', rssi: null,
+      time: startAt + sample.offset,
+    }));
+}
+
+/**
+ * Plays a recorded kettle run back at its real speed, as if it were happening
+ * now. The recording's first reading counts as having happened at `startAt`;
+ * readings due before the source starts are skipped (the caller stores those
+ * as history), the rest arrive on time.
+ */
+export class KettleReplaySource implements ReadingSource {
+  private timers: NodeJS.Timeout[] = [];
+
+  constructor(
+    private readonly handlers: SourceHandlers,
+    private readonly samples: RecordedSample[],
+    private readonly startAt: number,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  async start(): Promise<void> {
+    this.handlers.info({ sensorId: KETTLE_SENSOR_ID, name: 'simulated kettle', firmware: 'sim', periodMs: 5000, emissivity: 1 });
+    const begin = this.now();
+    this.samples.forEach((sample, seq) => {
+      const due = this.startAt + sample.offset;
+      if (due < begin) return;
+      this.timers.push(
+        setTimeout(() => {
+          this.handlers.reading({
+            sensorId: KETTLE_SENSOR_ID, seq, objectC: sample.objectC, ambientC: 25, source: 'sim', rssi: null, time: this.now(),
+          });
+        }, due - begin),
+      );
+    });
+    this.handlers.log(`simulator: replaying a recorded kettle run (${this.timers.length} readings to come)`);
+  }
+
+  async stop(): Promise<void> {
+    this.timers.forEach(clearTimeout);
+    this.timers = [];
   }
 }

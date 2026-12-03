@@ -11,9 +11,64 @@ export interface ReadingJson {
   rssi: number | null;
 }
 
+/** The moments of one kettle-to-press cycle, on the hub's clock. Null where it has not happened. */
+export interface CycleJson {
+  heating_at_ms: number | null;
+  boil_at_ms: number | null;
+  burner_off_at_ms: number | null;
+  pour_at_ms: number | null;
+  pour_manual: boolean;
+  press_at_ms: number | null;
+  ended_at_ms: number | null;
+}
+
+export type ModeState = 'idle' | 'heating' | 'boiling' | 'resting' | 'steeping' | 'press';
+
+export interface ModeJson {
+  id: string;
+  state: ModeState;
+  since_ms: number;
+  boil_eta_ms: number | null;
+  progress: number | null;
+  kettle_away: boolean;
+  steep_seconds: number;
+  plateau_c: number | null;
+  cycle: CycleJson;
+  last_cycle: CycleJson | null;
+}
+
+export interface ModeInfoJson {
+  id: string;
+  label: string;
+  description: string;
+}
+
+export interface EventJson {
+  time: string;
+  time_ms: number;
+  type: string;
+  manual: boolean;
+  detail: Record<string, unknown>;
+}
+
+export interface SettingsPatch {
+  name?: string | null;
+  location?: string | null;
+  watching?: string | null;
+  mode?: string | null;
+  steep_seconds?: number;
+}
+
 export interface SensorJson {
   id: string;
   name: string;
+  /** The name the sensor broadcasts, before any name chosen on the page. */
+  device_name: string | null;
+  location: string | null;
+  watching: string | null;
+  mode: ModeJson | null;
+  /** The hub's clock when it wrote this. */
+  now_ms: number;
   online: boolean;
   age_s: number | null;
   latest: ReadingJson | null;
@@ -55,4 +110,29 @@ export const fetchSensors = (): Promise<SensorJson[]> => getJson('/api/sensors')
 export function fetchHistory(sensorId: string, range: string, points: number, signal?: AbortSignal): Promise<HistoryJson> {
   const query = new URLSearchParams({ sensor: sensorId, range, points: String(points) });
   return getJson(`/api/history?${query}`, signal);
+}
+
+export const fetchModes = (): Promise<ModeInfoJson[]> => getJson('/api/modes');
+
+export function fetchEvents(sensorId: string, range: string, signal?: AbortSignal): Promise<EventJson[]> {
+  return getJson(`/api/sensors/${encodeURIComponent(sensorId)}/events?range=${range}`, signal);
+}
+
+async function sendJson<T>(method: string, url: string, body: unknown): Promise<T> {
+  const response = await fetch(url, {
+    method,
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = (await response.json().catch(() => ({}))) as T & { error?: string };
+  if (!response.ok) throw new Error(data.error ?? `HTTP ${response.status}`);
+  return data;
+}
+
+export function saveSettings(sensorId: string, patch: SettingsPatch): Promise<SensorJson> {
+  return sendJson('PUT', `/api/sensors/${encodeURIComponent(sensorId)}/settings`, patch);
+}
+
+export function sendCommand(sensorId: string, action: 'pour' | 'done' | 'reset'): Promise<SensorJson> {
+  return sendJson('POST', `/api/sensors/${encodeURIComponent(sensorId)}/command`, { action });
 }

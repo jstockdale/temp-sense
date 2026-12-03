@@ -5,3 +5,4 @@ firmware/build/
 *.log
 data-sim/
 temp-sense.env
+data-sim-kettle/

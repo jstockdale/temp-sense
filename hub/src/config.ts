@@ -9,7 +9,10 @@ export interface Config {
   ble: { enabled: boolean; adapter: string | null; rescanMs: number };
   /** 'auto' looks for a XIAO, 'off' disables USB, anything else is a device path. */
   serial: string;
-  sim: boolean;
+  /** 'mug' is a made-up sensor; 'kettle' replays a recorded boil at its real speed. */
+  sim: 'off' | 'mug' | 'kettle';
+  /** Kettle replay: how many seconds into the recording "now" is when the hub starts. */
+  simSkipSeconds: number;
   mqtt: { url: string; prefix: string; discoveryPrefix: string } | null;
   /** Individual readings older than this are dropped; per-minute summaries are kept. */
   rawRetentionDays: number;
@@ -26,7 +29,8 @@ function number(env: NodeJS.ProcessEnv, key: string, fallback: number): number {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): Config {
-  const sim = ['1', 'true', 'on', 'yes'].includes((env.TEMP_SENSE_SIM ?? '').toLowerCase());
+  const simText = (env.TEMP_SENSE_SIM ?? '').toLowerCase();
+  const sim: Config['sim'] = simText === 'kettle' ? 'kettle' : ['1', 'true', 'on', 'yes', 'mug'].includes(simText) ? 'mug' : 'off';
   const ble = (env.TEMP_SENSE_BLE ?? 'on').trim();
   const bleOff = ['off', '0', 'false', 'no'].includes(ble.toLowerCase());
   const mqttUrl = (env.TEMP_SENSE_MQTT_URL ?? '').trim();
@@ -35,7 +39,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
     port: number(env, 'TEMP_SENSE_PORT', 8080),
     // Simulated readings get their own directory so they can never end up in
     // the real history.
-    dataDir: path.resolve(cwd, env.TEMP_SENSE_DATA ?? (sim ? 'data-sim' : 'data')),
+    dataDir: path.resolve(cwd, env.TEMP_SENSE_DATA ?? (sim === 'off' ? 'data' : sim === 'mug' ? 'data-sim' : 'data-sim-kettle')),
     webDir: env.TEMP_SENSE_WEB === 'off' ? null : path.resolve(cwd, env.TEMP_SENSE_WEB ?? 'dist/web'),
     ble: {
       enabled: !bleOff,
@@ -44,6 +48,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
     },
     serial: (env.TEMP_SENSE_SERIAL ?? 'auto').trim() || 'auto',
     sim,
+    simSkipSeconds: number(env, 'TEMP_SENSE_SIM_SKIP_S', 870),
     mqtt: mqttUrl
       ? {
           url: mqttUrl,

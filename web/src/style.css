@@ -4,6 +4,9 @@
   --page: #f9f9f7;
   --surface: #fcfcfb;
   --text: #0b0b0b;
+  /* The same two again under fixed names, for the inverted block below. */
+  --paper: #fcfcfb;
+  --ink: #0b0b0b;
   --text-2: #52514e;
   --muted: #898781;
   --grid: #e1e0d9;
@@ -22,6 +25,8 @@
     --page: #0d0d0d;
     --surface: #1a1a19;
     --text: #f0efec;
+    --paper: #1a1a19;
+    --ink: #f0efec;
     --text-2: #c3c2b7;
     --muted: #898781;
     --grid: #2c2c2a;
@@ -380,4 +385,415 @@ th {
   .stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+
+/* ---------------------------------------------------------------- views */
+
+.view {
+  display: grid;
+  gap: 16px;
+}
+.view[hidden],
+.mode-panel[hidden] {
+  display: none;
+}
+.where {
+  color: var(--text-2);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.back {
+  color: var(--text-2);
+  font-size: 14px;
+  white-space: nowrap;
+}
+.back::before {
+  content: '← ';
+}
+.inline-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-2);
+}
+.button {
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 14px;
+  min-height: 36px;
+  cursor: pointer;
+}
+.button:hover {
+  background: var(--wash);
+}
+.button:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+.button-primary {
+  background: var(--text);
+  color: var(--surface);
+  border-color: var(--text);
+  font-weight: 600;
+}
+.button-primary:hover {
+  background: var(--text-2);
+}
+.button-quiet {
+  border-color: transparent;
+  background: none;
+  color: var(--text-2);
+}
+
+/* ------------------------------------------------------------ mode panel */
+
+.mode-panel {
+  display: grid;
+  gap: 12px;
+}
+.mp-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.mp-step {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+/* Each step's state is a shape as well as a shade: tick, filled dot, ring. */
+.mp-step-icon {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--axis);
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+  line-height: 1;
+  flex: none;
+}
+.mp-step[data-step='done'] {
+  color: var(--text-2);
+}
+.mp-step[data-step='done'] .mp-step-icon {
+  border-color: var(--text-2);
+}
+.mp-step[data-step='done'] .mp-step-icon::before {
+  content: '✓';
+}
+.mp-step[data-step='current'] {
+  color: var(--text);
+  font-weight: 600;
+}
+.mp-step[data-step='current'] .mp-step-icon {
+  border-color: var(--text);
+  background: var(--text);
+}
+.mp-main {
+  display: grid;
+  gap: 4px;
+}
+.mp-headline {
+  font-size: 18px;
+  font-weight: 600;
+}
+.mp-figure {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+}
+.mp-figure[hidden],
+.mp-meter[hidden],
+.mp-note[hidden] {
+  display: none;
+}
+.mp-figure-value {
+  font-size: 48px;
+  font-weight: 600;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+.mp-figure-label {
+  color: var(--text-2);
+}
+.mp-meter {
+  height: 8px;
+  max-width: 420px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--series-object) 22%, transparent);
+  overflow: hidden;
+  margin: 4px 0;
+}
+.mp-meter-fill {
+  height: 100%;
+  background: var(--series-object);
+  border-radius: 4px;
+  transition: width 400ms;
+}
+.mp-detail {
+  color: var(--text-2);
+  font-size: 14px;
+}
+.mp-note {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 14px;
+  margin-top: 4px;
+}
+.mp-note-icon::before {
+  content: 'i';
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1.5px solid var(--text-2);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-2);
+}
+.mp-note[data-kind='warning'] .mp-note-icon::before {
+  content: '!';
+  border-color: var(--warning);
+  background: var(--warning);
+  color: #0b0b0b;
+}
+.mp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.mp-actions .button-quiet {
+  margin-left: auto;
+}
+/* "Press now" is the one moment a panel asks for attention, so it inverts:
+   ink becomes the background and paper the text. Swapping the colour roles
+   here lets everything inside (steps, buttons, notes) follow without rules of
+   its own. */
+.mode-panel[data-state='press']:not(.mode-panel-card),
+.sensor-card[data-state='press'] {
+  --surface: var(--ink);
+  --text: var(--paper);
+  --text-2: color-mix(in srgb, var(--paper) 74%, var(--ink));
+  --muted: color-mix(in srgb, var(--paper) 62%, var(--ink));
+  --axis: color-mix(in srgb, var(--paper) 45%, var(--ink));
+  --grid: color-mix(in srgb, var(--paper) 25%, var(--ink));
+  --border: color-mix(in srgb, var(--paper) 40%, var(--ink));
+  --wash: color-mix(in srgb, var(--paper) 14%, transparent);
+  background: var(--surface);
+  color: var(--text);
+  border-color: var(--surface);
+}
+
+/* -------------------------------------------------------------- overview */
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 16px;
+}
+.sensor-card {
+  display: grid;
+  gap: 12px;
+  align-content: start;
+  color: inherit;
+  text-decoration: none;
+}
+.sensor-card:hover {
+  border-color: var(--axis);
+}
+.sensor-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+.sensor-card .status {
+  font-size: 13px;
+  white-space: nowrap;
+}
+.mode-panel-card .mp-figure-value {
+  font-size: 40px;
+}
+.sensor-card-temps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  color: var(--text-2);
+  font-size: 13px;
+  padding-top: 12px;
+  border-top: 1px solid var(--grid);
+}
+.sensor-card-temp {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.sensor-card-temp strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.sensor-card-age {
+  margin-left: auto;
+  color: var(--muted);
+}
+.sensor-card-plain .sensor-card-temps {
+  border-top: 0;
+  padding-top: 0;
+}
+/* Beside a number this size the key stroke would read as a minus sign. */
+.sensor-card-plain .sensor-card-temp:first-child .key {
+  display: none;
+}
+.sensor-card-plain .sensor-card-temp:first-child strong {
+  font-size: 40px;
+  line-height: 1.15;
+}
+
+/* ----------------------------------------------------------------- focus */
+
+body.focus-mode .page {
+  max-width: none;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: 16px 24px 24px;
+}
+.focus {
+  grid-template-rows: auto 1fr auto;
+  min-height: calc(100dvh - 40px);
+}
+.focus-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+.focus-title {
+  font-weight: 600;
+}
+.mode-panel-focus {
+  align-content: center;
+  justify-items: center;
+  text-align: center;
+  gap: 24px;
+  padding: 24px;
+  border-radius: 16px;
+}
+.mode-panel-focus .mp-steps {
+  justify-content: center;
+  font-size: clamp(14px, 2.2vw, 20px);
+  gap: 8px 28px;
+}
+.mode-panel-focus .mp-main {
+  justify-items: center;
+  gap: 8px;
+}
+.mode-panel-focus .mp-headline {
+  font-size: clamp(28px, 6vw, 60px);
+}
+.mode-panel-focus .mp-figure {
+  flex-direction: column;
+  align-items: center;
+}
+.mode-panel-focus .mp-figure-value {
+  font-size: clamp(88px, 24vw, 280px);
+  line-height: 1;
+}
+.mode-panel-focus .mp-figure-label,
+.mode-panel-focus .mp-detail,
+.mode-panel-focus .mp-note {
+  font-size: clamp(16px, 2.6vw, 24px);
+}
+.mode-panel-focus .mp-meter {
+  width: min(80vw, 640px);
+  max-width: none;
+  height: 12px;
+}
+.mode-panel-focus .mp-actions {
+  justify-content: center;
+}
+.mode-panel-focus .button {
+  min-height: 56px;
+  padding: 12px 24px;
+  font-size: 18px;
+}
+.mode-panel-focus .mp-actions .button-quiet {
+  margin-left: 0;
+}
+.focus-temp {
+  text-align: center;
+  color: var(--text-2);
+}
+.focus-temp-hero {
+  align-self: center;
+  grid-row: 2;
+  color: var(--text);
+  font-size: clamp(88px, 24vw, 280px);
+  font-weight: 600;
+  line-height: 1;
+}
+
+/* ---------------------------------------------------------------- dialog */
+
+dialog {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 20px;
+  width: min(92vw, 420px);
+}
+dialog::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+}
+dialog form {
+  display: grid;
+  gap: 14px;
+}
+.field {
+  display: grid;
+  gap: 4px;
+  font-size: 14px;
+  color: var(--text-2);
+}
+.field[hidden] {
+  display: none;
+}
+.field input {
+  font: inherit;
+  color: var(--text);
+  background: var(--page);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  min-height: 40px;
+}
+.form-error {
+  color: var(--text);
+  font-size: 14px;
+  border-left: 3px solid var(--critical);
+  padding-left: 10px;
+}
+.form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.tooltip-event {
+  color: var(--text-2);
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--grid);
 }

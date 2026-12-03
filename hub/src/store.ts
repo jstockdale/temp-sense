@@ -17,6 +17,36 @@ export interface StoredSensor {
   lastSeen: number;
 }
 
+/** What the user has told the hub about a sensor, and what its mode has learned. */
+export interface SensorSettings {
+  /** A name chosen on the page; overrides the name the sensor broadcasts. */
+  name: string | null;
+  /** Where it is, in the user's words: "Kitchen, above the stove". */
+  location: string | null;
+  /** What it is pointed at: "Gas kettle". */
+  watching: string | null;
+  /** Id of the active mode, or null for plain temperature. */
+  mode: string | null;
+  /** Per-mode options, keyed by mode id. */
+  modeConfig: Record<string, unknown>;
+  /** Per-mode learned values, keyed by mode id. */
+  calibration: Record<string, unknown>;
+}
+
+export const DEFAULT_SETTINGS: SensorSettings = {
+  name: null, location: null, watching: null, mode: null, modeConfig: {}, calibration: {},
+};
+
+/** Something that happened at a sensor: detected by a mode, or done by a person on the page. */
+export interface StoredEvent {
+  sensorId: string;
+  time: number;
+  type: string;
+  /** True when a person caused it (a button on the page), false when a mode detected it. */
+  manual: boolean;
+  detail: Record<string, unknown>;
+}
+
 /** Columns of equal length: one entry per time bucket that holds data. */
 export interface History {
   /** Width of each bucket in milliseconds. */
@@ -96,6 +126,18 @@ export class Store {
         ambient_min REAL    NOT NULL,
         ambient_max REAL    NOT NULL,
         PRIMARY KEY (sensor_id, time)
+      ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS sensor_settings (
+        sensor_id TEXT PRIMARY KEY,
+        settings  TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS events (
+        sensor_id TEXT    NOT NULL,
+        time      INTEGER NOT NULL,
+        type      TEXT    NOT NULL,
+        manual    INTEGER NOT NULL,
+        detail    TEXT    NOT NULL,
+        PRIMARY KEY (sensor_id, time, type)
       ) WITHOUT ROWID;
     `);
   }
@@ -226,6 +268,56 @@ export class Store {
        FROM readings WHERE sensor_id = ? AND time >= ? AND time < ? ORDER BY time`,
     );
     yield* statement.iterate(sensorId, from, to) as IterableIterator<Reading>;
+  }
+
+  settings(sensorId: string): SensorSettings {
+    const row = this.db.prepare(`SELECT settings FROM sensor_settings WHERE sensor_id = ?`).get(sensorId) as
+      | { settings: string }
+      | undefined;
+    if (!row) return structuredClone(DEFAULT_SETTINGS);
+    return { ...structuredClone(DEFAULT_SETTINGS), ...(JSON.parse(row.settings) as Partial<SensorSettings>) };
+  }
+
+  saveSettings(sensorId: string, settings: SensorSettings): void {
+    this.db
+      .prepare(
+        `INSERT INTO sensor_settings (sensor_id, settings) VALUES (?, ?)
+         ON CONFLICT (sensor_id) DO UPDATE SET settings = excluded.settings`,
+      )
+      .run(sensorId, JSON.stringify(settings));
+  }
+
+  /** Records events. One already stored with the same sensor, time and type is left as it is. */
+  addEvents(events: StoredEvent[]): void {
+    const insert = this.db.prepare(
+      `INSERT OR IGNORE INTO events (sensor_id, time, type, manual, detail) VALUES (?, ?, ?, ?, ?)`,
+    );
+    this.db.transaction((rows: StoredEvent[]) => {
+      for (const e of rows) insert.run(e.sensorId, Math.round(e.time), e.type, e.manual ? 1 : 0, JSON.stringify(e.detail));
+    })(events);
+  }
+
+  /** Events from `from` (inclusive) to `to` (exclusive), oldest first. */
+  events(sensorId: string, from: number, to: number, only?: 'manual' | 'detected'): StoredEvent[] {
+    const filter = only === 'manual' ? 'AND manual = 1' : only === 'detected' ? 'AND manual = 0' : '';
+    const rows = this.db
+      .prepare(
+        `SELECT sensor_id AS sensorId, time, type, manual, detail FROM events
+         WHERE sensor_id = ? AND time >= ? AND time < ? ${filter} ORDER BY time, type`,
+      )
+      .all(sensorId, from, to) as { sensorId: string; time: number; type: string; manual: number; detail: string }[];
+    return rows.map((row) => ({
+      sensorId: row.sensorId,
+      time: row.time,
+      type: row.type,
+      manual: row.manual === 1,
+      detail: JSON.parse(row.detail) as Record<string, unknown>,
+    }));
+  }
+
+  /** Removes detected (not manual) events in a time range, before a mode re-reads that stretch of history. */
+  deleteDetectedEvents(sensorId: string, from: number, to: number): void {
+    this.db.prepare(`DELETE FROM events WHERE sensor_id = ? AND manual = 0 AND time >= ? AND time < ?`).run(sensorId, from, to);
   }
 
   /** Drops individual readings past the retention limit. Returns how many went. */

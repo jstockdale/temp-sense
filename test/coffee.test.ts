@@ -1,0 +1,415 @@
+// Coffee mode, tested against a real recorded boil and against made-up
+// curves for the cases that run did not contain.
+//
+// The recording (test/fixtures/kettle-gas-1.csv) is the gas kettle on
+// 2026-12-02. While it ran, the person at the stove sent a message at each
+// moment; those times are the ground truth below. Messages take a few seconds
+// to type, so they trail the event slightly.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { Ingest } from '../hub/src/ingest.js';
+import { CoffeeMode, type ModeEvent, type Sample } from '../hub/src/modes/coffee.js';
+import { ModeManager } from '../hub/src/modes/manager.js';
+import { buildServer } from '../hub/src/server.js';
+import { Store } from '../hub/src/store.js';
+
+const utc = (hms: string): number => Date.parse(`2026-12-03T${hms}Z`);
+const SECOND = 1000;
+const MINUTE = 60 * SECOND;
+
+const SAID = {
+  burnerLit: utc('07:28:37'),
+  boiling: utc('07:36:59'),
+  whistling: utc('07:37:34'),
+  burnerOff: utc('07:37:59'), // typed some 20 s after the reading dropped at 07:37:40
+  pouring: utc('07:39:02'),
+};
+
+function load(file: string): Sample[] {
+  return fs
+    .readFileSync(path.join(import.meta.dirname, file), 'utf8')
+    .trim()
+    .split('\n')
+    .slice(1)
+    .map((line) => {
+      const [time, value] = line.split(',').map(Number);
+      return { time: time!, value: value! };
+    });
+}
+
+const recording: Sample[] = load('fixtures/kettle-gas-1.csv');
+
+// 33 minutes before that run, recorded while the sensor sat on a desk being
+// tested: a hand held in front of it several times (up to 36 degC), a wire
+// pulled out and put back, then carried to the kitchen and taped up.
+const handling: Sample[] = load('fixtures/handling-1.csv');
+
+function replay(mode: CoffeeMode, samples: Sample[]): ModeEvent[] {
+  return samples.flatMap((sample) => mode.push(sample));
+}
+
+const timeOf = (events: ModeEvent[], type: string): number => {
+  const event = events.find((e) => e.type === type);
+  if (!event) throw new Error(`no ${type} event; got ${events.map((e) => e.type).join(', ')}`);
+  return event.time;
+};
+
+/** Readings every 5 s following `curve` (seconds -> degC), with a little repeatable noise. */
+function synth(start: number, seconds: number, curve: (t: number) => number): Sample[] {
+  const samples: Sample[] = [];
+  for (let t = 0; t <= seconds; t += 5) {
+    const noise = Math.sin(t * 12.9898) * 0.15;
+    samples.push({ time: start + t * SECOND, value: Math.round((curve(t) + noise) * 100) / 100 });
+  }
+  return samples;
+}
+
+describe('coffee mode on the recorded gas-kettle run', () => {
+  it('finds each moment close to when the person at the stove called it', () => {
+    const mode = new CoffeeMode();
+    const events = replay(mode, recording);
+
+    expect(Math.abs(timeOf(events, 'heating') - SAID.burnerLit)).toBeLessThanOrEqual(15 * SECOND);
+    expect(Math.abs(timeOf(events, 'boil') - SAID.boiling)).toBeLessThanOrEqual(15 * SECOND);
+    // The reading dropped at 07:37:40; the message came later.
+    expect(Math.abs(timeOf(events, 'burner_off') - utc('07:37:40'))).toBeLessThanOrEqual(5 * SECOND);
+    expect(Math.abs(timeOf(events, 'pour') - SAID.pouring)).toBeLessThanOrEqual(5 * SECOND);
+    // The boil was seen before the whistle.
+    expect(timeOf(events, 'boil')).toBeLessThan(SAID.whistling);
+
+    // In order, and each only once: the refill lift afterwards is not a second pour.
+    expect(events.map((e) => e.type)).toEqual([
+      'heating', 'boil', 'burner_off', 'pour', 'kettle_back', 'kettle_lifted', 'kettle_back', 'press_due',
+    ]);
+    expect(events.every((e) => !e.manual)).toBe(true);
+  });
+
+  it('says press 3 min 30 s after the pour', () => {
+    const mode = new CoffeeMode({ steepSeconds: 210 });
+    const events = replay(mode, recording);
+    expect(timeOf(events, 'press_due')).toBe(timeOf(events, 'pour') + 210 * SECOND);
+    expect(mode.view(utc('07:44:00')).state).toBe('press');
+    expect(mode.view(utc('07:41:00')).cycle.pressAt).toBe(timeOf(events, 'pour') + 210 * SECOND);
+  });
+
+  it('learns what this kettle reads at the boil', () => {
+    const mode = new CoffeeMode();
+    replay(mode, recording);
+    const learned = mode.getCalibration();
+    expect(learned.runs).toBe(1);
+    expect(learned.plateauC).toBeGreaterThan(45.3);
+    expect(learned.plateauC).toBeLessThan(45.9);
+    expect(mode.takeCalibrationChange()).toBe(true);
+    expect(mode.takeCalibrationChange()).toBe(false);
+  });
+
+  it('gives no boil estimate on a first run, and a close one once it has seen a boil', () => {
+    const first = new CoffeeMode();
+    const boilAt = timeOf(replay(first, recording), 'boil');
+    const fresh = new CoffeeMode();
+    for (const sample of recording) {
+      fresh.push(sample);
+      if (sample.time < boilAt - MINUTE) expect(fresh.view(sample.time).boilEta).toBeNull();
+    }
+
+    // Second time round, knowing the plateau. Note this is the same run the
+    // plateau came from, so it shows the arithmetic works, not how well it
+    // carries over to another day.
+    const second = new CoffeeMode(undefined, first.getCalibration());
+    const errors = new Map<number, number>();
+    for (const sample of recording) {
+      second.push(sample);
+      const view = second.view(sample.time);
+      const elapsed = Math.floor((sample.time - SAID.burnerLit) / MINUTE);
+      if (view.state === 'heating' && view.boilEta !== null && !errors.has(elapsed)) {
+        errors.set(elapsed, (view.boilEta - boilAt) / SECOND);
+      }
+    }
+    expect(errors.has(0)).toBe(false); // too early to say
+    expect(Math.abs(errors.get(2)!)).toBeLessThan(75);
+    expect(Math.abs(errors.get(4)!)).toBeLessThan(45);
+    expect(Math.abs(errors.get(6)!)).toBeLessThan(25);
+    expect(Math.abs(errors.get(8)!)).toBeLessThan(15);
+  });
+
+  it('reports progress towards the boil while heating', () => {
+    const first = new CoffeeMode();
+    replay(first, recording);
+    const second = new CoffeeMode(undefined, first.getCalibration());
+    let halfway = 0;
+    for (const sample of recording) {
+      second.push(sample);
+      if (sample.time === recording.find((s) => s.time >= utc('07:33:00'))!.time) halfway = second.view(sample.time).progress!;
+    }
+    expect(halfway).toBeGreaterThan(0.45);
+    expect(halfway).toBeLessThan(0.65);
+  });
+});
+
+describe('coffee mode on a recording of the sensor being handled', () => {
+  it('sees no kettle in it', () => {
+    const peak = Math.max(...handling.map((s) => s.value));
+    expect(peak).toBeGreaterThan(33); // the recording really does contain warm hands
+    const mode = new CoffeeMode();
+    expect(replay(mode, handling)).toEqual([]);
+    expect(mode.getCalibration().runs).toBe(0);
+  });
+
+  it('still finds the real run when it follows straight after', () => {
+    const mode = new CoffeeMode();
+    const events = replay(mode, [...handling, ...recording.filter((s) => s.time > handling[handling.length - 1]!.time)]);
+    expect(events.filter((e) => e.type === 'heating')).toHaveLength(1);
+    expect(events.filter((e) => e.type === 'pour')).toHaveLength(1);
+    expect(Math.abs(timeOf(events, 'pour') - SAID.pouring)).toBeLessThanOrEqual(5 * SECOND);
+  });
+});
+
+describe('coffee mode on made-up curves', () => {
+  const T0 = utc('12:00:00');
+  const room = (seconds: number, start = T0): Sample[] => synth(start, seconds, () => 24.4);
+
+  it('stays quiet when nothing is happening', () => {
+    const mode = new CoffeeMode();
+    expect(replay(mode, room(30 * 60))).toEqual([]);
+    expect(mode.view(T0 + 30 * MINUTE).state).toBe('idle');
+  });
+
+  it('does not take someone standing at the stove for a lit burner', () => {
+    const mode = new CoffeeMode();
+    const samples = [
+      ...room(5 * 60),
+      // A warm body in view: up 2 degC for 90 s, then gone.
+      ...synth(T0 + 305 * SECOND, 90, () => 26.4),
+      ...room(5 * 60, T0 + 400 * SECOND),
+    ];
+    expect(replay(mode, samples)).toEqual([]);
+    expect(mode.view(samples[samples.length - 1]!.time).state).toBe('idle');
+  });
+
+  // Lit at t=0: a 2 degC jump from the flame, then 2.3 degC a minute.
+  const climb = (t: number): number => 26.4 + (2.3 / 60) * t;
+
+  it('counts a burner turned off right at the boil, with no plateau to see', () => {
+    const mode = new CoffeeMode();
+    const lit = T0 + 5 * MINUTE;
+    const boilSeconds = 500; // reaches 45.6
+    const samples = [
+      ...room(295),
+      ...synth(lit, boilSeconds, climb),
+      // Off at once: down 2 degC, then cooling slowly.
+      ...synth(lit + (boilSeconds + 5) * SECOND, 120, (t) => 43.5 - 0.01 * t),
+    ];
+    const events = replay(mode, samples);
+    expect(events.map((e) => e.type)).toEqual(['heating', 'boil', 'burner_off']);
+    expect(Math.abs(timeOf(events, 'heating') - lit)).toBeLessThanOrEqual(10 * SECOND);
+    expect(Math.abs(timeOf(events, 'burner_off') - (lit + 505 * SECOND))).toBeLessThanOrEqual(10 * SECOND);
+    expect(events.find((e) => e.type === 'burner_off')!.detail.boiled).toBe(true);
+    expect(mode.view(samples[samples.length - 1]!.time).state).toBe('resting');
+    expect(mode.getCalibration().plateauC).toBeGreaterThan(44.5);
+  });
+
+  it('does not call it a boil when the burner goes off well short of where this kettle boils', () => {
+    const mode = new CoffeeMode(undefined, { plateauC: 45.6, runs: 3 });
+    const lit = T0 + 5 * MINUTE;
+    const samples = [
+      ...room(295),
+      ...synth(lit, 240, climb), // reaches 35.6
+      ...synth(lit + 245 * SECOND, 120, (t) => 33.6 - 0.01 * t),
+    ];
+    const events = replay(mode, samples);
+    expect(events.map((e) => e.type)).toEqual(['heating', 'burner_off']);
+    expect(events[1]!.detail.boiled).toBe(false);
+    expect(mode.getCalibration()).toEqual({ plateauC: 45.6, runs: 3 });
+  });
+
+  it('times a steep started by hand, and closes the cycle on "done"', () => {
+    const mode = new CoffeeMode({ steepSeconds: 210 });
+    replay(mode, room(120));
+    const poured = T0 + 3 * MINUTE;
+    expect(mode.command(poured, 'pour')).toEqual([{ time: poured, type: 'pour', manual: true, detail: {} }]);
+    expect(mode.view(poured + MINUTE)).toMatchObject({
+      state: 'steeping',
+      cycle: { pourAt: poured, pourManual: true, pressAt: poured + 210 * SECOND },
+    });
+
+    expect(mode.advance(poured + 209 * SECOND)).toEqual([]);
+    expect(mode.advance(poured + 211 * SECOND).map((e) => [e.type, e.time])).toEqual([['press_due', poured + 210 * SECOND]]);
+    expect(mode.view(poured + 215 * SECOND).state).toBe('press');
+
+    const done = mode.command(poured + 220 * SECOND, 'done');
+    expect(done.map((e) => e.type)).toEqual(['pressed', 'cycle']);
+    expect(done[1]!.detail).toMatchObject({ how: 'done', pour_at: poured, pour_manual: true, press_at: poured + 210 * SECOND });
+    const after = mode.view(poured + 221 * SECOND);
+    expect(after.state).toBe('idle');
+    expect(after.lastCycle).toMatchObject({ pourAt: poured, endedAt: poured + 220 * SECOND });
+  });
+
+  it('moves the press time when the steep time is changed mid-steep', () => {
+    const mode = new CoffeeMode({ steepSeconds: 210 });
+    mode.command(T0, 'pour');
+    mode.setConfig({ steepSeconds: 240 });
+    expect(mode.view(T0 + SECOND).cycle.pressAt).toBe(T0 + 240 * SECOND);
+    expect(mode.advance(T0 + 215 * SECOND)).toEqual([]);
+    expect(mode.advance(T0 + 241 * SECOND).map((e) => e.type)).toEqual(['press_due']);
+  });
+
+  it('closes by itself if nobody says "done"', () => {
+    const mode = new CoffeeMode({ steepSeconds: 60 });
+    mode.command(T0, 'pour');
+    const events = mode.advance(T0 + 11 * MINUTE + SECOND);
+    expect(events.map((e) => e.type)).toEqual(['press_due', 'cycle']);
+    expect(events[1]!.detail.how).toBe('timeout');
+    expect(mode.view(T0 + 12 * MINUTE).state).toBe('idle');
+  });
+
+  it('can be reset from any point', () => {
+    const mode = new CoffeeMode();
+    mode.command(T0, 'pour');
+    expect(mode.command(T0 + 10 * SECOND, 'reset').map((e) => e.type)).toEqual(['reset']);
+    expect(mode.view(T0 + 11 * SECOND)).toMatchObject({ state: 'idle', cycle: { pourAt: null } });
+    expect(mode.command(T0 + 12 * SECOND, 'reset')).toEqual([]);
+    expect(mode.command(T0 + 13 * SECOND, 'nonsense')).toEqual([]);
+  });
+});
+
+describe('modes in the hub', () => {
+  const SENSOR = 'DF:97:10:AE:5E:42';
+  const closers: (() => Promise<void> | void)[] = [];
+  afterEach(async () => {
+    for (const close of closers.splice(0)) await close();
+  });
+
+  function hub(startAt: number) {
+    const clock = { now: startAt };
+    const store = new Store(':memory:', 30);
+    store.insertAll(
+      recording.map((sample, i) => ({
+        sensorId: SENSOR, seq: i, objectC: sample.value, ambientC: 25, source: 'ble' as const, rssi: -55, time: sample.time,
+      })),
+    );
+    const ingest = new Ingest(store, { dedupWindowMs: 60_000, staleAfterMs: 60_000 });
+    const modes = new ModeManager(store, ingest, () => clock.now);
+    modes.start();
+    const app = buildServer({ ingest, store, modes, webDir: null, now: () => clock.now });
+    closers.push(() => modes.stop(), () => app.close());
+    return { clock, store, ingest, modes, app };
+  }
+
+  const json = { 'content-type': 'application/json' };
+
+  it('switching a mode on reads back through the stored history', async () => {
+    // Half a minute into the steep.
+    const { app, store } = hub(utc('07:39:35'));
+    const before = (await app.inject('/api/sensors')).json()[0];
+    expect(before).toMatchObject({ mode: null, location: null, watching: null, name: SENSOR });
+
+    const saved = await app.inject({
+      method: 'PUT',
+      url: `/api/sensors/${encodeURIComponent(SENSOR)}/settings`,
+      headers: json,
+      payload: { name: 'Stove', location: 'Kitchen, above the stove', watching: 'Gas kettle', mode: 'coffee', steep_seconds: 210 },
+    });
+    expect(saved.statusCode).toBe(200);
+    const sensor = saved.json();
+    expect(sensor).toMatchObject({
+      name: 'Stove',
+      location: 'Kitchen, above the stove',
+      watching: 'Gas kettle',
+      now_ms: utc('07:39:35'),
+      mode: { id: 'coffee', state: 'steeping', steep_seconds: 210, kettle_away: false },
+    });
+    expect(Math.abs(sensor.mode.cycle.pour_at_ms - SAID.pouring)).toBeLessThanOrEqual(5 * SECOND);
+    expect(sensor.mode.cycle.press_at_ms).toBe(sensor.mode.cycle.pour_at_ms + 210 * SECOND);
+    expect(sensor.mode.plateau_c).toBeGreaterThan(45.3);
+
+    const events = (await app.inject(`/api/sensors/${encodeURIComponent(SENSOR)}/events?from=2026-12-03T07:00:00Z&to=2026-12-03T08:00:00Z`)).json();
+    expect(events.map((e: { type: string }) => e.type)).toEqual(['heating', 'boil', 'burner_off', 'pour', 'kettle_back']);
+    expect(events[0]).toMatchObject({ manual: false, time: new Date(events[0].time_ms).toISOString() });
+
+    const current = (await app.inject('/api/current')).json();
+    expect(current).toMatchObject({ name: 'Stove', mode: 'coffee', mode_state: 'steeping' });
+    expect(current.seconds_to_press).toBeGreaterThan(170);
+    expect(current.seconds_to_press).toBeLessThan(185);
+
+    expect(store.settings(SENSOR).calibration.coffee).toMatchObject({ runs: 1 });
+  });
+
+  it('survives a restart without counting the same boil twice or losing a button press', async () => {
+    const first = hub(utc('07:40:00'));
+    first.modes.update(SENSOR, { mode: 'coffee' });
+    // The automatic pour was right, but say the person restarts the timer by hand.
+    first.clock.now = utc('07:40:10');
+    first.modes.command(SENSOR, 'pour');
+    expect(first.modes.view(SENSOR)!.cycle).toMatchObject({ pourAt: utc('07:40:10'), pourManual: true });
+
+    // A second hub on the same data, started later.
+    const ingest = new Ingest(first.store, { dedupWindowMs: 60_000, staleAfterMs: 60_000 });
+    const again = new ModeManager(first.store, ingest, () => utc('07:41:00'));
+    again.start();
+    closers.push(() => again.stop());
+    expect(again.view(SENSOR)).toMatchObject({ state: 'steeping', cycle: { pourAt: utc('07:40:10'), pourManual: true } });
+    expect(first.store.settings(SENSOR).calibration.coffee).toMatchObject({ runs: 1 });
+
+    const types = first.store.events(SENSOR, utc('07:00:00'), utc('08:00:00')).map((e) => `${e.type}${e.manual ? '*' : ''}`);
+    expect(types).toEqual(['heating', 'boil', 'burner_off', 'pour', 'kettle_back', 'kettle_lifted', 'kettle_back', 'pour*']);
+  });
+
+  it('runs the timer out with no readings arriving, and takes "done" from the page', async () => {
+    const { app, clock, modes } = hub(utc('07:40:00'));
+    modes.update(SENSOR, { mode: 'coffee' });
+    const changes: string[] = [];
+    modes.on('change', (id) => changes.push(id));
+
+    clock.now = utc('07:42:40');
+    (modes as unknown as { tick(): void }).tick();
+    expect(changes).toEqual([SENSOR]);
+    expect(modes.view(SENSOR)!.state).toBe('press');
+    expect((await app.inject('/api/current')).json().seconds_to_press).toBeLessThan(0);
+
+    const done = await app.inject({
+      method: 'POST', url: `/api/sensors/${encodeURIComponent(SENSOR)}/command`, headers: json, payload: { action: 'done' },
+    });
+    expect(done.statusCode).toBe(200);
+    expect(done.json().mode).toMatchObject({ state: 'idle' });
+    expect(done.json().mode.last_cycle.ended_at_ms).toBe(utc('07:42:40'));
+  });
+
+  it('refuses bad settings and commands', async () => {
+    const { app } = hub(utc('07:40:00'));
+    const url = `/api/sensors/${encodeURIComponent(SENSOR)}`;
+    const put = (payload: unknown) => app.inject({ method: 'PUT', url: `${url}/settings`, headers: json, payload: payload as object });
+    expect((await put({ mode: 'ramen' })).statusCode).toBe(400);
+    expect((await put({ steep_seconds: 2 })).statusCode).toBe(400);
+    expect((await put({ location: 'x'.repeat(81) })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'PUT', url: '/api/sensors/00:00:00:00:00:00/settings', headers: json, payload: {} })).statusCode).toBe(404);
+
+    const post = (payload: unknown) => app.inject({ method: 'POST', url: `${url}/command`, headers: json, payload: payload as object });
+    expect((await post({ action: 'pour' })).statusCode).toBe(409); // no mode on
+    expect((await post({ action: 'explode' })).statusCode).toBe(400);
+    // A form post, which a page on another site could send without asking, is not accepted.
+    const form = await app.inject({ method: 'POST', url: `${url}/command`, headers: { 'content-type': 'text/plain' }, payload: '{"action":"pour"}' });
+    expect(form.statusCode).toBe(415);
+
+    expect((await app.inject('/api/modes')).json()).toEqual([expect.objectContaining({ id: 'coffee', label: 'Coffee' })]);
+  });
+
+  it('applies a shorter steep time at once, even if that means the timer is already over', async () => {
+    const { modes, store } = hub(utc('07:41:00')); // two minutes into a 3:30 steep
+    modes.update(SENSOR, { mode: 'coffee' });
+    expect(modes.view(SENSOR)!.state).toBe('steeping');
+    modes.update(SENSOR, { steepSeconds: 90 });
+    expect(modes.view(SENSOR)!.state).toBe('press');
+    expect(store.events(SENSOR, utc('07:00:00'), utc('08:00:00')).map((e) => e.type)).toContain('press_due');
+  });
+
+  it('clears a mode and its panel when set back to none', async () => {
+    const { modes } = hub(utc('07:40:00'));
+    modes.update(SENSOR, { mode: 'coffee', location: '  Kitchen  ' });
+    expect(modes.settings(SENSOR).location).toBe('Kitchen');
+    modes.update(SENSOR, { mode: null, location: '' });
+    expect(modes.view(SENSOR)).toBeNull();
+    expect(modes.settings(SENSOR)).toMatchObject({ mode: null, location: null });
+  });
+});

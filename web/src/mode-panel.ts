@@ -1,0 +1,266 @@
+// The mode panel: what a sensor's mode is doing right now, and the buttons to
+// correct it. One component at three sizes: a strip on the sensor page, a
+// compact block on an overview card, and the whole screen in the focus view.
+
+import type { ModeJson, SensorJson } from './api.js';
+import { formatClock, formatRough, formatSpan, formatTimeOfDay } from './units.js';
+
+export type Variant = 'page' | 'card' | 'focus';
+export type Action = 'pour' | 'done' | 'reset' | 'sound';
+
+export interface PanelHost {
+  act(sensorId: string, action: Action): void;
+  soundOn(): boolean;
+}
+
+interface Button {
+  action: Action;
+  label: string;
+  primary?: boolean;
+}
+
+interface Content {
+  /** Index of the current step in STEPS, or -1 before anything has started. */
+  step: number;
+  headline: string;
+  /** The one number that matters now, and what it counts. */
+  figure: string | null;
+  figureLabel: string | null;
+  detail: string;
+  /** Progress towards the boil, 0 to 1, when known. */
+  meter: number | null;
+  note: { kind: 'info' | 'warning'; text: string } | null;
+  buttons: Button[];
+}
+
+const STEPS = ['Heat', 'Boil', 'Pour', 'Steep', 'Press'];
+
+/** Works out what the panel should say. `now` is the hub's clock. */
+export function describe(sensor: SensorJson, mode: ModeJson, now: number): Content {
+  const cycle = mode.cycle;
+  const since = (at: number | null): number => (at === null ? 0 : Math.max(0, now - at));
+  const startTimer: Button = { action: 'pour', label: 'Start steep timer' };
+  const base = { meter: null, note: null as Content['note'], figure: null, figureLabel: null };
+  let content: Content;
+
+  switch (mode.state) {
+    case 'idle': {
+      const last = mode.last_cycle;
+      let detail = 'The timer starts by itself when the burner is lit.';
+      if (last?.heating_at_ms != null && last.boil_at_ms != null) {
+        detail = `Last time: ${formatSpan(last.boil_at_ms - last.heating_at_ms)} from lighting to the boil.`;
+      }
+      content = { ...base, step: -1, headline: 'Waiting for the kettle', detail, buttons: [startTimer] };
+      break;
+    }
+    case 'heating': {
+      const lit = cycle.heating_at_ms ?? mode.since_ms;
+      const elapsed = `Burner lit ${formatTimeOfDay(lit)} · ${formatSpan(since(lit))} so far`;
+      if (mode.boil_eta_ms !== null) {
+        content = {
+          ...base,
+          step: 0,
+          headline: 'Heating',
+          figure: formatRough((mode.boil_eta_ms - now) / 1000),
+          figureLabel: mode.boil_eta_ms - now <= 20_000 ? 'now boiling' : 'to the boil, roughly',
+          detail: elapsed,
+          meter: mode.progress,
+          buttons: [startTimer, { action: 'reset', label: 'Not heating' }],
+        };
+      } else {
+        content = {
+          ...base,
+          step: 0,
+          headline: 'Heating',
+          figure: formatClock(since(lit) / 1000),
+          figureLabel: 'so far',
+          detail: `Burner lit ${formatTimeOfDay(lit)}`,
+          note:
+            mode.plateau_c === null
+              ? { kind: 'info', text: 'Learning where this kettle boils. Time-to-boil estimates start with the next boil.' }
+              : null,
+          buttons: [startTimer, { action: 'reset', label: 'Not heating' }],
+        };
+      }
+      break;
+    }
+    case 'boiling': {
+      const boiling = since(cycle.boil_at_ms);
+      content = {
+        ...base,
+        step: 1,
+        headline: 'Boiling',
+        figure: formatClock(boiling / 1000),
+        figureLabel: 'at the boil',
+        detail: `Since ${formatTimeOfDay(cycle.boil_at_ms ?? mode.since_ms)}`,
+        note: boiling >= 3 * 60_000 ? { kind: 'warning', text: `Boiling for ${formatSpan(boiling)}. Is the burner still on?` } : null,
+        buttons: [startTimer],
+      };
+      break;
+    }
+    case 'resting':
+      content = {
+        ...base,
+        step: 2,
+        headline: 'Off the heat',
+        figure: formatClock(since(cycle.burner_off_at_ms ?? mode.since_ms) / 1000),
+        figureLabel: 'since the burner went off',
+        detail: 'Pour when ready. The steep timer starts when the kettle is lifted.',
+        buttons: [{ ...startTimer, label: 'Poured: start timer' }, { action: 'reset', label: 'Cancel' }],
+      };
+      break;
+    case 'steeping': {
+      const press = cycle.press_at_ms ?? now;
+      content = {
+        ...base,
+        step: 3,
+        headline: 'Steeping',
+        figure: formatClock((press - now) / 1000),
+        figureLabel: 'until press',
+        detail:
+          `Poured ${formatTimeOfDay(cycle.pour_at_ms ?? mode.since_ms)}` +
+          `${cycle.pour_manual ? '' : ' (seen by the sensor)'} · press at ${formatTimeOfDay(press)}`,
+        buttons: [{ action: 'pour', label: 'Restart timer' }, { action: 'reset', label: 'Cancel' }],
+      };
+      break;
+    }
+    case 'press':
+      content = {
+        ...base,
+        step: 4,
+        headline: 'Press now',
+        figure: `+${formatClock(since(cycle.press_at_ms) / 1000)}`,
+        figureLabel: `past ${formatClock(mode.steep_seconds)}`,
+        detail: `Poured ${formatTimeOfDay(cycle.pour_at_ms ?? mode.since_ms)} · steeped ${formatSpan(since(cycle.pour_at_ms))}`,
+        buttons: [{ action: 'done', label: 'Done', primary: true }, { action: 'pour', label: 'Restart timer' }],
+      };
+      break;
+  }
+
+  if (!sensor.online && mode.state !== 'idle' && content.note === null) {
+    content.note = { kind: 'warning', text: 'Sensor offline. Timers keep running, but nothing new can be detected.' };
+  }
+  return content;
+}
+
+function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+export class ModePanel {
+  private key = '';
+  private sensorId = '';
+  private steps: HTMLLIElement[] = [];
+  private headline!: HTMLElement;
+  private figure!: HTMLElement;
+  private figureValue!: HTMLElement;
+  private figureLabel!: HTMLElement;
+  private meter!: HTMLElement;
+  private meterFill!: HTMLElement;
+  private detail!: HTMLElement;
+  private note!: HTMLElement;
+  private noteText!: HTMLElement;
+  private actions!: HTMLElement;
+  private sound: HTMLButtonElement | null = null;
+
+  constructor(
+    private readonly host: HTMLElement,
+    private readonly variant: Variant,
+    private readonly owner: PanelHost,
+  ) {}
+
+  update(sensor: SensorJson, now: number): void {
+    const mode = sensor.mode;
+    if (!mode) {
+      this.host.replaceChildren();
+      this.key = '';
+      return;
+    }
+    const content = describe(sensor, mode, now);
+    // The buttons are only rebuilt when the set of them changes. Rebuilding
+    // them every second would swallow a tap that lands mid-rebuild.
+    const key = `${sensor.id}|${mode.state}|${content.buttons.map((b) => b.label).join(',')}`;
+    if (key !== this.key) {
+      this.key = key;
+      this.sensorId = sensor.id;
+      this.build(content);
+    }
+
+    this.host.dataset.state = mode.state;
+    this.steps.forEach((step, index) => {
+      step.dataset.step = index < content.step ? 'done' : index === content.step ? 'current' : 'todo';
+      if (index === content.step) step.setAttribute('aria-current', 'step');
+      else step.removeAttribute('aria-current');
+    });
+    this.headline.textContent = content.headline;
+    this.figure.hidden = content.figure === null;
+    this.figureValue.textContent = content.figure ?? '';
+    this.figureLabel.textContent = content.figureLabel ?? '';
+    this.meter.hidden = content.meter === null;
+    if (content.meter !== null) {
+      this.meter.setAttribute('aria-valuenow', String(Math.round(content.meter * 100)));
+      this.meterFill.style.width = `${Math.round(content.meter * 100)}%`;
+    }
+    this.detail.textContent = content.detail;
+    this.note.hidden = content.note === null;
+    this.note.dataset.kind = content.note?.kind ?? 'info';
+    this.noteText.textContent = content.note?.text ?? '';
+    if (this.sound) {
+      const on = this.owner.soundOn();
+      this.sound.textContent = on ? 'Sound on' : 'Sound off';
+      this.sound.setAttribute('aria-pressed', String(on));
+    }
+  }
+
+  private build(content: Content): void {
+    this.host.replaceChildren();
+
+    const list = element('ol', 'mp-steps');
+    this.steps = STEPS.map((label) => {
+      const item = element('li', 'mp-step');
+      item.append(element('span', 'mp-step-icon'), element('span', 'mp-step-label', label));
+      list.append(item);
+      return item;
+    });
+
+    const main = element('div', 'mp-main');
+    this.headline = element('p', 'mp-headline');
+    this.figure = element('p', 'mp-figure');
+    this.figureValue = element('span', 'mp-figure-value');
+    this.figureLabel = element('span', 'mp-figure-label');
+    this.figure.append(this.figureValue, this.figureLabel);
+    this.meter = element('div', 'mp-meter');
+    this.meter.setAttribute('role', 'progressbar');
+    this.meter.setAttribute('aria-label', 'Progress towards the boil');
+    this.meter.setAttribute('aria-valuemin', '0');
+    this.meter.setAttribute('aria-valuemax', '100');
+    this.meterFill = element('div', 'mp-meter-fill');
+    this.meter.append(this.meterFill);
+    this.detail = element('p', 'mp-detail');
+    this.note = element('p', 'mp-note');
+    this.note.append(element('span', 'mp-note-icon'), (this.noteText = element('span', 'mp-note-text')));
+    main.append(this.headline, this.figure, this.meter, this.detail, this.note);
+
+    this.actions = element('div', 'mp-actions');
+    this.sound = null;
+    if (this.variant !== 'card') {
+      for (const button of content.buttons) {
+        const node = element('button', button.primary ? 'button button-primary' : 'button', button.label);
+        node.type = 'button';
+        node.addEventListener('click', () => this.owner.act(this.sensorId, button.action));
+        this.actions.append(node);
+      }
+      this.sound = element('button', 'button button-quiet');
+      this.sound.type = 'button';
+      this.sound.addEventListener('click', () => this.owner.act(this.sensorId, 'sound'));
+      this.actions.append(this.sound);
+    }
+
+    // On a card the steps are left out: the headline and number are enough at a glance.
+    if (this.variant === 'card') this.host.append(main);
+    else this.host.append(list, main, this.actions);
+  }
+}

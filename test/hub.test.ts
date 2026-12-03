@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { parseBthome, parseTempSenseAdvert } from '../hub/src/bthome.js';
 import { loadConfig } from '../hub/src/config.js';
 import { Ingest } from '../hub/src/ingest.js';
+import { ModeManager } from '../hub/src/modes/manager.js';
 import { buildServer, parseDuration, parseTime } from '../hub/src/server.js';
 import { addressFromPath, usableRssi } from '../hub/src/sources/ble.js';
 import { parseLine } from '../hub/src/sources/serial.js';
@@ -266,11 +267,15 @@ describe('configuration', () => {
   it('has safe defaults and keeps simulated data apart', () => {
     const real = loadConfig({}, '/srv/temp-sense');
     expect(real).toMatchObject({
-      port: 8080, dataDir: '/srv/temp-sense/data', serial: 'auto', sim: false, mqtt: null,
+      port: 8080, dataDir: '/srv/temp-sense/data', serial: 'auto', sim: 'off', mqtt: null,
       ble: { enabled: true, adapter: null, rescanMs: 2500 },
     });
     const sim = loadConfig({ TEMP_SENSE_SIM: '1', TEMP_SENSE_BLE: 'off' }, '/srv/temp-sense');
     expect(sim.dataDir).toBe('/srv/temp-sense/data-sim');
+    expect(sim.sim).toBe('mug');
+    expect(loadConfig({ TEMP_SENSE_SIM: 'kettle' }, '/srv/temp-sense')).toMatchObject({
+      sim: 'kettle', dataDir: '/srv/temp-sense/data-sim-kettle', simSkipSeconds: 870,
+    });
     expect(sim.ble.enabled).toBe(false);
     expect(loadConfig({ TEMP_SENSE_BLE: 'hci1' }).ble).toMatchObject({ enabled: true, adapter: 'hci1' });
     expect(() => loadConfig({ TEMP_SENSE_PORT: 'eighty' })).toThrow(/TEMP_SENSE_PORT/);
@@ -287,9 +292,10 @@ describe('HTTP API', () => {
   function serve(now: number) {
     const store = new Store(':memory:', 30);
     const ingest = new Ingest(store, { dedupWindowMs: 60_000, staleAfterMs: 60_000 });
-    const app = buildServer({ ingest, store, webDir: null, now: () => now });
+    const modes = new ModeManager(store, ingest, () => now);
+    const app = buildServer({ ingest, store, modes, webDir: null, now: () => now });
     close = () => app.close();
-    return { app, ingest, store };
+    return { app, ingest, store, modes };
   }
 
   it('parses ranges and times', () => {

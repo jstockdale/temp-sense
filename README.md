@@ -139,11 +139,20 @@ npm start
 ```
 
 Then open <http://localhost:8080/>, or `http://<the hub's address>:8080/` from
-another device. The hub listens on all network interfaces by default and
-everything it serves is read-only.
+another device. The hub listens on all network interfaces by default and has
+no login. Readings are read-only; anyone on your network can also change a
+sensor's name, location and mode and press its mode's buttons (start a timer,
+mark it done), because that is what the page does.
 
-To try the page without a sensor, `npm run sim` serves a made-up one on port
-8081 (its data goes to `data-sim/`, never into the real history).
+To try the page without a sensor:
+
+- `npm run sim` serves a made-up sensor on port 8081;
+- `npm run sim:kettle` replays a real recorded kettle boil at its true speed
+  on port 8082, starting four minutes into the heating, alongside the made-up
+  sensor. It is the quick way to watch Coffee mode go through every step.
+
+Simulated data goes to `data-sim/` and `data-sim-kettle/`, never into the
+real history.
 
 | Variable | Default | |
 |---|---|---|
@@ -185,14 +194,79 @@ Restart=on-failure
 WantedBy=default.target
 ```
 
+## Locations and modes
+
+Each sensor can be given a **name**, a **location** ("Kitchen, above the
+stove"), what it is **watching** ("Gas kettle") and a **mode**. All four are
+set on the sensor's page (the Mode menu and the Edit button) and kept by the
+hub, so they follow the sensor to every device that opens the page.
+
+A mode is a way of reading the temperature for a purpose. With no mode a
+sensor is a thermometer with a history. With a mode the hub also watches the
+readings for the moments that matter and runs the timers that follow.
+
+The page has three views of the same thing:
+
+| View | Address | For |
+|---|---|---|
+| Overview | `#/` | Every sensor as a card: where it is, what its mode is doing, the number that matters. This is home once there are two sensors; with one, home is that sensor's page. |
+| Sensor | `#/s/<id>` | One sensor: its mode's panel, current readings, history chart with the mode's events marked on it, past cycles. |
+| Full screen | `#/s/<id>/focus` | The mode's panel filling the screen, for a tablet or phone left on the counter. Keeps the screen on where the browser allows it (it does on `localhost`; from another device over plain `http` it does not). |
+
+### Coffee mode
+
+For a kettle on a gas burner, then a French press. From the temperature alone
+it works out:
+
+| Step | How it is seen |
+|---|---|
+| Burner lit | the reading starts a steady climb |
+| Time to the boil | the climb's slope, and what this kettle read at its last boil |
+| Boiling | the climb stops and the reading sits flat |
+| Burner off | a drop of a degree or two within one reading |
+| Poured | a jump of several degrees within one reading as the kettle is lifted |
+| Press | pour time plus the steep time (3 min 30 s unless changed under Edit) |
+
+When it is time to press, the panel inverts and says "Press now", the browser
+tab's title changes, and the page chimes if "Sound" has been switched on
+(browsers only allow sound after a tap on the page). "Done" closes the cycle
+and adds it to the list of past cycles with how long each part took.
+
+Every automatic step has a manual way round it: "Start steep timer" starts or
+restarts the steep from now, "Not heating" and "Cancel" clear a wrong guess.
+
+What to know about how far to trust it:
+
+- It was built from **one recorded run** (2026-12-02; the recording is the
+  test fixture). On that run it placed the boil 6 s after the person at the
+  stove called it and the pour within a second of their message. Other
+  kettles, burners, fill levels and sensor positions have not been tried.
+- The time-to-boil estimate needs one earlier boil to learn from, so the first
+  boil with a kettle shows elapsed time only. On the recorded run, replayed
+  with its own plateau, the estimate was about a minute late at two minutes in
+  and within 15 s for the last two minutes.
+- The sensor gives one number for everything in its view. **Anything else
+  heating up in view looks like the kettle**: a pan on the next burner will
+  start a cycle.
+- With a reading every 5 s, the pour is timed to about ±3 s, and a pour that
+  takes less than 5 s can fall between two readings and be missed. That is
+  what "Start steep timer" is for.
+- A hand in front of the sensor, or someone standing at the stove, is not
+  taken for a burner: the climb has to still be going after two minutes. The
+  cost is that "Heating" appears about 90 s after the burner is lit.
+
 ## Using the readings
 
 ### HTTP
 
 | | |
 |---|---|
-| `GET /api/current` | the newest reading, flat: `object_c`, `ambient_c`, `online`, `age_s`, `time`, `rssi` |
-| `GET /api/sensors` | every sensor the hub knows, with its newest reading and link state |
+| `GET /api/current` | the newest reading, flat: `object_c`, `ambient_c`, `online`, `age_s`, `time`, `rssi`, plus `name`, `location`, `watching`, `mode`, `mode_state` and `seconds_to_press` |
+| `GET /api/sensors` | every sensor the hub knows, with its newest reading, link state, settings and its mode's full state |
+| `GET /api/sensors/<id>/events?range=24h` | what a sensor's mode has seen (`heating`, `boil`, `burner_off`, `pour`, `press_due`, `cycle`, ...) and what people pressed (`manual: true`) |
+| `GET /api/modes` | the modes a sensor can be put in |
+| `PUT /api/sensors/<id>/settings` | set any of `name`, `location`, `watching`, `mode` (`"coffee"` or `null`), `steep_seconds`. JSON body. |
+| `POST /api/sensors/<id>/command` | `{"action": "pour"}` starts the steep timer now, `"done"` closes the cycle, `"reset"` clears it. JSON body. |
 | `GET /api/history?range=24h` | averaged history as columns: `time_ms`, `count`, `object_c.{mean,min,max}`, `ambient_c.{mean,min,max}`. `range` takes `s`, `m`, `h`, `d`; or give `from` and `to` (ISO 8601 or epoch milliseconds). `points` sets how many buckets at most (default 600). |
 | `GET /api/export.csv?range=24h` | individual readings as CSV |
 | `GET /api/stream` | server-sent events: `reading` for each new reading, `sensor` when a sensor's state changes |
@@ -316,8 +390,11 @@ npm run test:firmware
 ```
 
 `npm test` covers the BTHome decoder, USB line parsing, de-duplication,
-history bucketing and retention, the HTTP API including the event stream, and
-the MQTT bridge against a real in-process broker. `test:firmware` compiles
+history bucketing and retention, the HTTP API including the event stream, the
+MQTT bridge against a real in-process broker, and Coffee mode. Coffee mode is
+tested against two real recordings in `test/fixtures`: a full kettle run, where
+it must find each step close to when the person at the stove called it, and
+half an hour of the sensor being handled, where it must find nothing. `test:firmware` compiles
 the firmware's checksum, temperature conversion and BTHome encoder on the PC
 and checks them against the worked examples in the Melexis datasheet and the
 BTHome format page.

@@ -67,10 +67,17 @@ const SERIES = [
   { index: 2, name: 'Ambient', color: '--series-ambient', min: 5, max: 6 },
 ] as const;
 
+/** Something that happened, drawn as a thin vertical line with a short label. */
+export interface Marker {
+  time: number;
+  label: string;
+}
+
 export class HistoryChart {
   private plot: uPlot | null = null;
   private data: ChartData | null = null;
   private unit: Unit = 'C';
+  private markers: Marker[] = [];
   private readonly dots: HTMLElement[];
   private readonly observer: ResizeObserver;
 
@@ -100,9 +107,10 @@ export class HistoryChart {
     host.addEventListener('blur', () => this.plot?.setCursor({ left: -10, top: -10 }));
   }
 
-  set(data: ChartData, unit: Unit): void {
+  set(data: ChartData, unit: Unit, markers: Marker[] = []): void {
     this.data = data;
     this.unit = unit;
+    this.markers = markers;
     if (this.plot) {
       this.plot.batch(() => {
         this.plot!.setData(data.columns, false);
@@ -164,11 +172,52 @@ export class HistoryChart {
         fill: withAlpha(colors[i]!, 0.14),
       })),
       hooks: {
-        draw: [(plot) => this.drawEnds(plot, colors)],
+        draw: [(plot) => this.drawMarkers(plot), (plot) => this.drawEnds(plot, colors)],
         setCursor: [(plot) => this.showReadout(plot, colors)],
       },
     };
     this.plot = new uPlot(options, this.data.columns, this.host);
+  }
+
+  /**
+   * A hairline at each event, with a short label at the top. Events seconds
+   * apart (boil, burner off, pour) would overprint each other, so labels drop
+   * to a lower row when the row above is taken, and sit to the left of their
+   * line when there is no room on the right. The crosshair read-out also
+   * names any event under it.
+   */
+  private drawMarkers(plot: uPlot): void {
+    if (this.markers.length === 0) return;
+    const context = plot.ctx;
+    const ratio = devicePixelRatio;
+    const { left, top, width, height } = plot.bbox;
+    const rowHeight = 14 * ratio;
+    const gap = 4 * ratio;
+    const rows: number[] = []; // for each row, the x its last label reaches
+    context.save();
+    context.font = `${11 * ratio}px system-ui, -apple-system, "Segoe UI", sans-serif`;
+    context.textBaseline = 'top';
+    for (const marker of [...this.markers].sort((a, b) => a.time - b.time)) {
+      const x = Math.round(plot.valToPos(marker.time, 'x', true));
+      if (x < left || x > left + width) continue;
+      context.fillStyle = cssVar('--axis');
+      context.fillRect(x, top, Math.max(1, Math.round(ratio)), height);
+
+      const labelWidth = context.measureText(marker.label).width;
+      const onLeft = x + gap + labelWidth > left + width;
+      const from = onLeft ? x - gap - labelWidth : x + gap;
+      let row = rows.findIndex((reached) => from >= reached + gap);
+      if (row === -1) row = rows.length;
+      if (row > 3) continue; // more than four deep: leave it to the read-out
+      rows[row] = from + labelWidth;
+      // A patch of the surface behind the text keeps it clear of the lines it crosses.
+      context.fillStyle = cssVar('--surface');
+      context.fillRect(from - 2 * ratio, top + row * rowHeight, labelWidth + 4 * ratio, rowHeight);
+      context.fillStyle = cssVar('--text-2');
+      context.textAlign = 'left';
+      context.fillText(marker.label, from, top + row * rowHeight + 1 * ratio);
+    }
+    context.restore();
   }
 
   /** A dot at the newest point of each line, named when the two are far enough apart to label. */
@@ -270,6 +319,16 @@ export class HistoryChart {
       }
       this.tooltip.append(line);
     });
+    // Events at this point in time: within half the spacing of the plotted points.
+    const xs = plot.data[0]!;
+    const spacing = xs.length > 1 ? (xs[xs.length - 1]! - xs[0]!) / (xs.length - 1) : 60_000;
+    for (const marker of this.markers) {
+      if (Math.abs(marker.time - time) > Math.max(spacing / 2, 2_500)) continue;
+      const line = document.createElement('div');
+      line.className = 'tooltip-event';
+      line.textContent = `${marker.label} · ${formatTime(marker.time, 0)}`;
+      this.tooltip.append(line);
+    }
     this.tooltip.hidden = false;
     // Beside the crosshair, on whichever side has room.
     const width = this.tooltip.offsetWidth;
