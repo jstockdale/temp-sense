@@ -30,6 +30,8 @@ export interface ModeJson {
   since_ms: number;
   boil_eta_ms: number | null;
   progress: number | null;
+  /** While heating: false until the hub is sure it is the burner. */
+  confirmed: boolean;
   kettle_away: boolean;
   steep_seconds: number;
   plateau_c: number | null;

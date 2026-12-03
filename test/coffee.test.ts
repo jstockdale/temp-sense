@@ -86,6 +86,26 @@ describe('coffee mode on the recorded gas-kettle run', () => {
     expect(events.every((e) => !e.manual)).toBe(true);
   });
 
+  it('shows heating within 30 s of the burner being lit, as a guess, and confirms it by two minutes', () => {
+    const mode = new CoffeeMode();
+    let shownAt = 0;
+    let confirmedAt = 0;
+    for (const sample of recording) {
+      mode.push(sample);
+      const view = mode.view(sample.time);
+      if (view.state !== 'heating') continue;
+      if (shownAt === 0) {
+        shownAt = sample.time;
+        expect(view.confirmed).toBe(false);
+        expect(view.boilEta).toBeNull();
+      }
+      if (confirmedAt === 0 && view.confirmed) confirmedAt = sample.time;
+    }
+    expect(shownAt).toBeGreaterThan(0);
+    expect(shownAt - SAID.burnerLit).toBeLessThanOrEqual(30 * SECOND);
+    expect(confirmedAt - SAID.burnerLit).toBeLessThanOrEqual(135 * SECOND);
+  });
+
   it('says press 3 min 30 s after the pour', () => {
     const mode = new CoffeeMode({ steepSeconds: 210 });
     const events = replay(mode, recording);
@@ -157,6 +177,26 @@ describe('coffee mode on a recording of the sensor being handled', () => {
     expect(mode.getCalibration().runs).toBe(0);
   });
 
+  it('guesses "heating" only briefly, and never confirms it', () => {
+    // The price of showing heating early: a warm hand moving in can look like
+    // a burner for a few readings. In this half hour it happens twice.
+    const mode = new CoffeeMode();
+    let guessing = 0;
+    let spells = 0;
+    let before = 'idle';
+    for (const sample of handling) {
+      mode.push(sample);
+      const view = mode.view(sample.time);
+      expect(view.state === 'heating' && view.confirmed).toBe(false);
+      if (view.state === 'heating') guessing++;
+      if (view.state === 'heating' && before !== 'heating') spells++;
+      before = view.state;
+    }
+    expect(spells).toBeLessThanOrEqual(2);
+    expect(guessing).toBeLessThanOrEqual(8); // readings, about 5 s each
+    expect(mode.view(handling[handling.length - 1]!.time).state).toBe('idle');
+  });
+
   it('still finds the real run when it follows straight after', () => {
     const mode = new CoffeeMode();
     const events = replay(mode, [...handling, ...recording.filter((s) => s.time > handling[handling.length - 1]!.time)]);
@@ -184,7 +224,31 @@ describe('coffee mode on made-up curves', () => {
       ...synth(T0 + 305 * SECOND, 90, () => 26.4),
       ...room(5 * 60, T0 + 400 * SECOND),
     ];
-    expect(replay(mode, samples)).toEqual([]);
+    for (const sample of samples) {
+      expect(mode.push(sample)).toEqual([]);
+      expect(mode.view(sample.time).state).toBe('idle'); // standing still: not even a guess
+    }
+  });
+
+  it('drops a guess when the warm thing stays but stops climbing', () => {
+    const mode = new CoffeeMode();
+    const arrive = T0 + 5 * MINUTE;
+    const samples = [
+      ...room(295),
+      // Someone leans in over half a minute (climbing 3 degC), then stays put for five.
+      ...synth(arrive, 30, (t) => 25.4 + 0.1 * t),
+      ...synth(arrive + 35 * SECOND, 300, () => 28.4),
+    ];
+    const states = new Set<string>();
+    let lastGuess = 0;
+    for (const sample of samples) {
+      expect(mode.push(sample)).toEqual([]);
+      const view = mode.view(sample.time);
+      states.add(view.state);
+      if (view.state === 'heating') lastGuess = sample.time;
+    }
+    expect([...states].sort()).toEqual(['heating', 'idle']); // it did guess
+    expect(lastGuess - arrive).toBeLessThanOrEqual(100 * SECOND); // and gave up once it went flat
     expect(mode.view(samples[samples.length - 1]!.time).state).toBe('idle');
   });
 

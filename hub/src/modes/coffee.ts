@@ -72,6 +72,8 @@ export interface CoffeeView {
   boilEta: number | null;
   /** How far the reading has climbed towards the boil, 0 to 1, while heating. */
   progress: number | null;
+  /** While heating: false until it has been confirmed as a burner and not something passing. */
+  confirmed: boolean;
   /** True while the kettle is off the burner. */
   kettleAway: boolean;
   steepSeconds: number;
@@ -87,21 +89,33 @@ const MINUTE = 60 * SECOND;
 const K = {
   /** Readings kept for the calculations below. */
   bufferMs: 20 * MINUTE,
-  /** Heating: the reading must be climbing at least this fast (run: 2.3 degC/min)... */
-  heatingSlope: 0.9,
-  /** ...and stand this far above its low point of the last three minutes... */
-  heatingRise: 1.5,
   /**
-   * ...for this long. It is longer than the minute the slope is measured over,
-   * so a single jump (a hand, someone stepping up to the stove) cannot hold it:
-   * a jump stops counting as a climb once it is more than a minute old.
+   * Heating is shown early and settled later, because half a minute of one
+   * number cannot tell a burner from a person stepping up to the stove.
+   *
+   * First look: the reading has stood at least `liftedBy` above its low point
+   * for `quickMs` or more, the newest reading is `heatingRise` above it, and
+   * the readings after the first raised one climb at `quickSlope` or faster.
+   * (Run: the flame lifts the reading about 2 degC at once and it then climbs
+   * 2.3 degC a minute, a little faster in the first half minute.) Over 20 s
+   * the slope is only known to about 0.6 degC a minute, so this is a guess.
    */
-  heatingHoldMs: 75 * SECOND,
+  liftedBy: 1.0,
+  heatingRise: 1.5,
+  quickMs: 20 * SECOND,
+  quickSlope: 1.2,
   /**
-   * Two minutes in, a real burner has gained at least this much and is still
-   * climbing at this rate over the last 90 s. Anything else is dropped. (A
-   * recording of the sensor being handled before it was mounted rose 5 degC
-   * and then sat there; it must not count.)
+   * The guess is dropped as soon as it stops looking like a burner: the
+   * reading falls back towards its low point, or `flatAfterMs` in the last
+   * minute's slope is under `flatSlope` (someone standing still is flat).
+   */
+  flatAfterMs: 75 * SECOND,
+  flatSlope: 0.6,
+  /**
+   * Two minutes in, a real burner has gained at least `confirmRise` and is
+   * still climbing at `confirmSlope` over the last 90 s. Only then is "burner
+   * lit" recorded. (A recording of the sensor being handled before it was
+   * mounted rose 5 degC and then sat there; it must not count.)
    */
   confirmAfterMs: 2 * MINUTE,
   confirmRise: 3,
@@ -165,8 +179,8 @@ export class CoffeeMode {
   private cycle = emptyCycle();
   private lastCycle: CoffeeCycle | null = null;
 
-  /** Idle and resting: since when the reading has looked like a lit burner. */
-  private risingSince: number | null = null;
+  /** Unconfirmed heating: how many readings in a row have been back near the low point. */
+  private fallenBack = 0;
   /** Heating: the reading just before the climb began. */
   private baseC = 0;
   /** Heating: whether it has been confirmed as a burner, and "burner lit" recorded. */
@@ -294,6 +308,7 @@ export class CoffeeMode {
       cycle: { ...this.cycle, pressAt: this.pressAt() },
       boilEta: this.state === 'heating' && this.boilEta !== null ? Math.max(this.boilEta, now) : null,
       progress,
+      confirmed: this.state !== 'heating' || this.heatingConfirmed,
       kettleAway: this.away !== null,
       steepSeconds: this.config.steepSeconds,
       plateauC: plateau,
@@ -310,7 +325,7 @@ export class CoffeeMode {
   private enter(state: CoffeeState, time: number): void {
     this.state = state;
     this.since = time;
-    this.risingSince = null;
+    this.fallenBack = 0;
     this.offCandidate = null;
     if (state === 'idle') {
       this.home = [];
@@ -364,20 +379,18 @@ export class CoffeeMode {
     for (let i = 2; i < recent.length; i++) {
       low = Math.min(low, median([recent[i - 2]!.value, recent[i - 1]!.value, recent[i]!.value]));
     }
-    const slope = this.slopePerMinute(MINUTE, sample.time);
-    const rising = slope !== null && slope >= K.heatingSlope && sample.value - low >= K.heatingRise;
-    if (!rising) {
-      this.risingSince = null;
-      return;
-    }
-    this.risingSince ??= sample.time;
-    if (sample.time - this.risingSince < K.heatingHoldMs) return;
+    if (sample.value - low < K.heatingRise) return;
 
-    // The climb began with the first reading that stood clear of the low point.
-    let start = sample.time;
-    for (let i = this.samples.length - 1; i >= 0 && this.samples[i]!.value > low + 0.8; i--) {
-      start = this.samples[i]!.time;
-    }
+    // The newest unbroken run of raised readings. Its first reading is where
+    // the jump is, so the slope is taken over the ones after it.
+    let first = this.samples.length - 1;
+    while (first > 0 && this.samples[first - 1]!.value - low >= K.liftedBy) first--;
+    const raised = this.samples.slice(first);
+    const start = raised[0]!.time;
+    if (sample.time - start < K.quickMs) return;
+    const climb = fitLine(raised.slice(1));
+    if (!climb || climb.slope * MINUTE < K.quickSlope) return;
+
     this.resume = this.state === 'resting' ? { since: this.since, cycle: { ...this.cycle } } : null;
     this.cycle = emptyCycle();
     this.cycle.heatingAt = start;
@@ -394,13 +407,9 @@ export class CoffeeMode {
     const elapsed = sample.time - start;
     const rise = sample.value - this.baseC;
 
-    if (!this.heatingConfirmed && elapsed >= K.confirmAfterMs) {
-      const stillClimbing = this.slopePerMinute(90 * SECOND, sample.time);
-      if (rise >= K.confirmRise && stillClimbing !== null && stillClimbing >= K.confirmSlope) {
-        this.heatingConfirmed = true;
-        events.push({ time: start, type: 'heating', manual: false, detail: { from_c: round(this.baseC) } });
-      } else {
-        // Something warm came into view and stayed; it was not the burner.
+    if (!this.heatingConfirmed) {
+      const cancel = (): void => {
+        // Something warm came into view; it was not the burner.
         const resume = this.resume;
         this.cycle = resume ? resume.cycle : emptyCycle();
         if (resume) {
@@ -409,7 +418,18 @@ export class CoffeeMode {
         } else {
           this.enter('idle', sample.time);
         }
-        return;
+      };
+      this.fallenBack = rise < K.liftedBy ? this.fallenBack + 1 : 0;
+      if (this.fallenBack >= 2) return cancel();
+      if (elapsed >= K.flatAfterMs) {
+        const lastMinute = this.slopePerMinute(MINUTE, sample.time);
+        if (lastMinute !== null && lastMinute < K.flatSlope) return cancel();
+      }
+      if (elapsed >= K.confirmAfterMs) {
+        const stillClimbing = this.slopePerMinute(90 * SECOND, sample.time);
+        if (rise < K.confirmRise || stillClimbing === null || stillClimbing < K.confirmSlope) return cancel();
+        this.heatingConfirmed = true;
+        events.push({ time: start, type: 'heating', manual: false, detail: { from_c: round(this.baseC) } });
       }
     }
 

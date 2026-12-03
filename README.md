@@ -176,23 +176,34 @@ Permissions: USB needs your user in the `dialout` group; Bluetooth needs
 access to BlueZ over D-Bus, which a desktop login has (on a headless box, add
 the user to the `bluetooth` group).
 
-To keep it running across reboots, a systemd user unit is enough
-(`~/.config/systemd/user/temp-sense.service`, then
-`systemctl --user enable --now temp-sense` and `loginctl enable-linger $USER`):
+### Running as a service
 
-```ini
-[Unit]
-Description=temp-sense hub
-After=bluetooth.target
+To have the hub start at boot and run without a terminal:
 
-[Service]
-WorkingDirectory=/path/to/temp-sense
-ExecStart=/usr/bin/node dist/hub/main.js
-Restart=on-failure
-
-[Install]
-WantedBy=default.target
+```bash
+scripts/install-service.sh
 ```
+
+It builds the hub, copies the result to `~/.local/share/temp-sense/app`,
+installs a systemd user service (`~/.config/systemd/user/temp-sense.service`),
+starts it, and turns on lingering so it runs whether or not you are logged in.
+
+| | |
+|---|---|
+| The running hub | `~/.local/share/temp-sense/app` (a copy; editing or building the source does not touch it) |
+| History and settings | `~/.local/share/temp-sense/data/temp-sense.sqlite` |
+| Optional settings | `~/.config/temp-sense/temp-sense.env`, one `NAME=value` per line |
+| Put a new version live | `scripts/deploy.sh` |
+| Logs | `journalctl --user -u temp-sense -f` |
+| Stop / start | `systemctl --user stop temp-sense` / `start` |
+| Remove the service | `scripts/install-service.sh remove` (leaves the app and history; delete `~/.local/share/temp-sense` to remove those) |
+
+Only one hub can use port 8080 and the USB port at a time, so stop the
+service before running `npm start` from the source. The simulators use other
+ports and no real sensor, and can run alongside it.
+
+A service cannot keep a sleeping machine awake: the hub records nothing while
+the computer is suspended.
 
 ## Locations and modes
 
@@ -251,9 +262,13 @@ What to know about how far to trust it:
 - With a reading every 5 s, the pour is timed to about ±3 s, and a pour that
   takes less than 5 s can fall between two readings and be missed. That is
   what "Start steep timer" is for.
-- A hand in front of the sensor, or someone standing at the stove, is not
-  taken for a burner: the climb has to still be going after two minutes. The
-  cost is that "Heating" appears about 90 s after the burner is lit.
+- "Heating" appears within about 30 s of lighting, as a guess marked "still
+  checking", because half a minute of one number cannot tell a burner from
+  someone leaning in. The guess is dropped if the reading falls back or stops
+  climbing, and only becomes a recorded "burner lit" after two minutes of
+  steady climb. So a warm hand moving into view can make "Heating" flash for
+  10 to 20 s (it did twice in the half-hour handling recording), but it never
+  starts a cycle or a timer.
 
 ## Using the readings
 

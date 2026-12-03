@@ -3,20 +3,25 @@
   "configurations": [
     {
       "name": "temp-sense",
-      "runtimeExecutable": "npm",
-      "runtimeArgs": ["start"],
+      "url": "http://localhost:8080",
       "port": 8080
     },
     {
       "name": "temp-sense-sim-kettle",
       "runtimeExecutable": "npm",
-      "runtimeArgs": ["run", "sim:kettle"],
+      "runtimeArgs": [
+        "run",
+        "sim:kettle"
+      ],
       "port": 8082
     },
     {
       "name": "temp-sense-sim",
       "runtimeExecutable": "npm",
-      "runtimeArgs": ["run", "sim"],
+      "runtimeArgs": [
+        "run",
+        "sim"
+      ],
       "port": 8081
     }
   ]

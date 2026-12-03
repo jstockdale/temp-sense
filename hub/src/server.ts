@@ -72,6 +72,7 @@ export function modeJson(view: CoffeeView | null): Record<string, unknown> | nul
     since_ms: view.since,
     boil_eta_ms: view.boilEta === null ? null : Math.round(view.boilEta),
     progress: view.progress === null ? null : round(view.progress, 3),
+    confirmed: view.confirmed,
     kettle_away: view.kettleAway,
     steep_seconds: view.steepSeconds,
     plateau_c: view.plateauC,

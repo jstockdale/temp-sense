@@ -75,8 +75,9 @@ export function describe(sensor: SensorJson, mode: ModeJson, now: number): Conte
           figure: formatClock(since(lit) / 1000),
           figureLabel: 'so far',
           detail: `Burner lit ${formatTimeOfDay(lit)}`,
-          note:
-            mode.plateau_c === null
+          note: !mode.confirmed
+            ? { kind: 'info', text: 'Just started. Still checking that this is the burner and not someone at the stove.' }
+            : mode.plateau_c === null
               ? { kind: 'info', text: 'Learning where this kettle boils. Time-to-boil estimates start with the next boil.' }
               : null,
           buttons: [startTimer, { action: 'reset', label: 'Not heating' }],

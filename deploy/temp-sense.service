@@ -1,0 +1,21 @@
+# temp-sense hub as a systemd user service.
+# Installed by scripts/install-service.sh; see README.md, "Running as a service".
+#
+# %h is your home directory. The service runs a deployed copy of the built hub
+# (app/), not the source checkout, so building or editing the source never
+# changes what is running. History is kept beside it in data/.
+
+[Unit]
+Description=temp-sense hub (sensor history, web page and API on port 8080)
+
+[Service]
+WorkingDirectory=%h/.local/share/temp-sense/app
+Environment=TEMP_SENSE_DATA=%h/.local/share/temp-sense/data
+# Optional settings, one NAME=value per line (for instance TEMP_SENSE_MQTT_URL).
+EnvironmentFile=-%h/.config/temp-sense/temp-sense.env
+ExecStart=/usr/bin/node dist/hub/main.js
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
