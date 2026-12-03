@@ -8,7 +8,7 @@
 // "#/s/<id>/focus" its full-screen view.
 
 import {
-  fetchEvents, fetchHistory, fetchModes, fetchSensors, saveDeviceSettings, saveSettings, sendCommand,
+  fetchEvents, fetchHistory, fetchModes, fetchSensors, saveDeviceSettings, saveSettings, sendCommand, whenParams, type When,
   type DevicePatch, type EventJson, type HistoryJson, type ReadingJson, type SensorJson,
 } from './api.js';
 import { formatTime, gapThreshold, HistoryChart, toChartData, type Marker } from './chart.js';
@@ -18,7 +18,12 @@ import { formatAge, formatBucket, formatClock, formatSpan, formatTemperature, pa
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 
-const RANGES = ['1h', '6h', '24h', '7d', '30d'];
+const RANGES = ['1h', '3h', '6h', '12h', '24h', '3d', '7d', '30d'];
+const HOUR_MS = 3_600_000;
+const RANGE_MS: Record<string, number> = {
+  '1h': HOUR_MS, '3h': 3 * HOUR_MS, '6h': 6 * HOUR_MS, '12h': 12 * HOUR_MS, '24h': 24 * HOUR_MS,
+  '3d': 72 * HOUR_MS, '7d': 168 * HOUR_MS, '30d': 720 * HOUR_MS,
+};
 const TABLE_ROWS = 500;
 
 // What a failed read reported by the sensor means, in plain words.
@@ -61,6 +66,11 @@ const state = {
   clockOffset: 0,
   unit: stored<Unit>('temp-sense.unit', ['C', 'F'], 'C'),
   range: stored('temp-sense.range', RANGES, '24h'),
+  /**
+   * Where the chart's right-hand edge is, in hub time, when the person has
+   * scrolled back; null while the chart follows the present.
+   */
+  viewEnd: null as number | null,
   history: null as HistoryJson | null,
   events: [] as EventJson[],
   cycles: [] as EventJson[],
@@ -270,6 +280,8 @@ function renderSensor(sensor: SensorJson | null): void {
 
   if (sensor && historyFor !== sensor.id) {
     historyFor = sensor.id;
+    state.viewEnd = null;
+    chart.resetY();
     state.history = null;
     state.events = [];
     state.cycles = [];
@@ -302,10 +314,46 @@ function renderAge(sensor: SensorJson | null): void {
   $('link-note').textContent = parts.length > 0 ? `Via ${parts.join(' and ')}` : ' ';
 }
 
+/** The stretch the chart should show: a range ending now, or fixed ends once scrolled back. */
+function chartWhen(): When {
+  if (state.viewEnd === null) return state.range;
+  return { from: Math.round(state.viewEnd - RANGE_MS[state.range]!), to: Math.round(state.viewEnd) };
+}
+
+/** The earliest the chart's right-hand edge may go: half a chart before the sensor's first reading. */
+function earliestEnd(sensor: SensorJson): number {
+  return Math.min(hubNow(), Date.parse(sensor.first_seen) + RANGE_MS[state.range]! / 2);
+}
+
+/** Moves the chart through time by `deltaMs` (negative is earlier). Reaching the present goes back to live. */
+function moveView(deltaMs: number): void {
+  const sensor = shownSensor();
+  if (!sensor) return;
+  const now = hubNow();
+  const end = Math.max(earliestEnd(sensor), (state.viewEnd ?? now) + deltaMs);
+  const next = end >= now - 1000 ? null : end;
+  if (next === state.viewEnd && deltaMs !== 0) return;
+  state.viewEnd = next;
+  render();
+  void loadHistory();
+}
+
 function renderControls(): void {
   for (const button of document.querySelectorAll<HTMLButtonElement>('#ranges button')) {
     button.setAttribute('aria-pressed', String(button.dataset.range === state.range));
   }
+  // Scrolling back in time: say plainly that the chart is not live, and offer the way back.
+  const sensor = shownSensor();
+  const live = state.viewEnd === null;
+  $<HTMLButtonElement>('later').disabled = live;
+  $<HTMLButtonElement>('earlier').disabled = !sensor || (state.viewEnd ?? hubNow()) <= earliestEnd(sensor) + 1000;
+  const chip = $<HTMLButtonElement>('live');
+  chip.dataset.live = String(live);
+  chip.disabled = live;
+  // The chart's own subtitle says which stretch is on screen.
+  chip.textContent = live ? 'Live' : 'Paused';
+  chip.title = live ? 'The chart follows new readings as they arrive' : 'The chart is showing the past and is not updating. Click to return to live.';
+  $('chart').parentElement!.dataset.paused = String(!live);
   for (const button of document.querySelectorAll<HTMLButtonElement>('[data-unit]')) {
     button.setAttribute('aria-pressed', String(button.dataset.unit === state.unit));
   }
@@ -325,11 +373,14 @@ function renderHistory(): void {
   chart.set(toChartData(history, state.unit, gapThreshold(history, sensor.period_ms)), state.unit, markers);
 
   const averaged = history.count.some((n) => n > 1);
-  $('chart-sub').textContent = empty
+  // Scrolled back: lead with which stretch this is (to the minute), since it is not the present.
+  const minute = Math.max(span, HOUR_MS + 1);
+  const past = state.viewEnd === null ? '' : `Not live: ${formatTime(history.from_ms, minute)} to ${formatTime(history.to_ms, minute)} · `;
+  $('chart-sub').textContent = past + (empty
     ? `°${state.unit}`
     : averaged
       ? `°${state.unit} · ${formatBucket(history.bucket_ms)} averages; the shaded band runs from each period's lowest to highest reading`
-      : `°${state.unit} · every reading`;
+      : `°${state.unit} · every reading`);
 
   // Summary of the object temperature over the range. The mean weights each
   // bucket by how many readings it holds.
@@ -374,7 +425,7 @@ function renderHistory(): void {
     ? 'No readings in this time range.'
     : `${shown === history.time_ms.length ? 'All' : `The newest ${shown} of`} ${history.time_ms.length} ${formatBucket(history.bucket_ms)} periods in the chart, newest first.`;
 
-  const query = new URLSearchParams({ sensor: sensor.id, range: state.range });
+  const query = new URLSearchParams({ sensor: sensor.id, ...whenParams(chartWhen()) });
   $<HTMLAnchorElement>('csv-link').href = `/api/export.csv?${query}`;
   $<HTMLAnchorElement>('history-link').href = `/api/history?${query}`;
   renderCycles(sensor);
@@ -427,8 +478,8 @@ async function loadHistory(): Promise<void> {
     const points = Math.max(320, Math.min(900, Math.round($('chart').clientWidth / 1.5)));
     const none: Promise<EventJson[]> = Promise.resolve([]);
     const [history, events, month] = await Promise.all([
-      fetchHistory(sensor.id, state.range, points, request.signal),
-      sensor.mode ? fetchEvents(sensor.id, state.range, request.signal) : none,
+      fetchHistory(sensor.id, chartWhen(), points, request.signal),
+      sensor.mode ? fetchEvents(sensor.id, chartWhen(), request.signal) : none,
       sensor.mode ? fetchEvents(sensor.id, '30d', request.signal) : none,
     ]);
     if (request.signal.aborted) return;
@@ -442,7 +493,8 @@ async function loadHistory(): Promise<void> {
     console.warn('history failed', error);
   }
   // Keep the chart moving: reload once per bucket, at least every 10 s and at
-  // most once a minute.
+  // most once a minute. A chart scrolled back to the past stays as it is.
+  if (state.viewEnd !== null) return;
   const every = Math.min(60_000, Math.max(10_000, state.history?.bucket_ms ?? 10_000));
   historyTimer = window.setTimeout(() => void loadHistory(), every);
 }
@@ -568,9 +620,123 @@ $('ranges').addEventListener('click', (event) => {
   if (!range || range === state.range || !RANGES.includes(range)) return;
   state.range = range;
   remember('temp-sense.range', range);
+  // A chart scrolled back keeps its right-hand edge, as far as the new range allows.
+  if (state.viewEnd !== null) {
+    moveView(0);
+    return;
+  }
   render();
   void loadHistory();
 });
+
+// Moving through time: the two buttons step half a chart; dragging the chart
+// sideways, or a sideways scroll on a trackpad, moves it by as much as it was
+// pushed; the chip goes back to the present.
+// The temperature axis: fits everything by itself until someone zooms it.
+chart.onZoomChange = (zoomed) => {
+  $<HTMLButtonElement>('y-fit').disabled = !zoomed;
+  $('yzoom').dataset.zoomed = String(zoomed);
+};
+$('y-in').addEventListener('click', () => chart.zoomY(1.6));
+$('y-out').addEventListener('click', () => chart.zoomY(1 / 1.6));
+$('y-fit').addEventListener('click', () => chart.resetY());
+$('chart').addEventListener('dblclick', () => chart.resetY());
+
+$('earlier').addEventListener('click', () => moveView(-RANGE_MS[state.range]! / 2));
+$('later').addEventListener('click', () => moveView(RANGE_MS[state.range]! / 2));
+$('live').addEventListener('click', () => moveView(Infinity));
+{
+  const host = $('chart');
+  // One finger (or the mouse) dragged sideways moves through time. Two
+  // fingers zoom the temperature axis as they spread or close, and slide it
+  // as they move up or down together.
+  const touching = new Map<number, { x: number; y: number }>();
+  let drag: { x: number; pointer: number; moved: boolean } | null = null;
+  let pinch: { gap: number; middle: number } | null = null;
+  const pinchNow = (): { gap: number; middle: number } => {
+    const [a, b] = [...touching.values()] as [{ x: number; y: number }, { x: number; y: number }];
+    return { gap: Math.max(12, Math.hypot(a.x - b.x, a.y - b.y)), middle: (a.y + b.y) / 2 };
+  };
+  // While dragged, the plot slides inside its frame; the frame, and the
+  // read-out and dots that sit beside the plot, stay where they are.
+  const slide = (px: number | null): void => {
+    const plot = host.querySelector<HTMLElement>('.uplot');
+    if (plot) plot.style.transform = px === null ? '' : `translateX(${px}px)`;
+  };
+  const dropDrag = (): void => {
+    drag = null;
+    slide(null);
+    delete host.dataset.dragging;
+  };
+  host.addEventListener('pointerdown', (event) => {
+    touching.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (touching.size === 2) {
+      dropDrag();
+      pinch = pinchNow();
+      for (const id of touching.keys()) host.setPointerCapture(id);
+    } else if (touching.size === 1 && event.button === 0) {
+      drag = { x: event.clientX, pointer: event.pointerId, moved: false };
+    }
+  });
+  host.addEventListener('pointermove', (event) => {
+    if (touching.has(event.pointerId)) touching.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pinch && touching.size === 2) {
+      const now = pinchNow();
+      chart.zoomY(now.gap / pinch.gap, now.middle);
+      chart.panY(now.middle - pinch.middle);
+      pinch = now;
+      return;
+    }
+    if (!drag || event.pointerId !== drag.pointer) return;
+    const dx = event.clientX - drag.x;
+    if (!drag.moved && Math.abs(dx) < 8) return;
+    if (!drag.moved) {
+      drag.moved = true;
+      host.setPointerCapture(event.pointerId);
+      host.dataset.dragging = 'true';
+    }
+    slide(dx);
+  });
+  const release = (event: PointerEvent): void => {
+    touching.delete(event.pointerId);
+    if (pinch) {
+      // The finger that stays down must not start dragging the chart sideways.
+      if (touching.size < 2) pinch = null;
+      return;
+    }
+    if (!drag || event.pointerId !== drag.pointer) return;
+    const dx = event.clientX - drag.x;
+    const moved = drag.moved;
+    dropDrag();
+    // Dragging the chart to the right brings earlier readings into view.
+    if (moved && event.type === 'pointerup') moveView((-dx / Math.max(1, host.clientWidth)) * RANGE_MS[state.range]!);
+  };
+  host.addEventListener('pointerup', release);
+  host.addEventListener('pointercancel', release);
+
+  let pushed = 0;
+  let settle: number | undefined;
+  host.addEventListener(
+    'wheel',
+    (event) => {
+      // A pinch on a trackpad arrives as a scroll with Ctrl held, as does Ctrl and the wheel.
+      if (event.ctrlKey) {
+        event.preventDefault();
+        chart.zoomY(Math.exp(-event.deltaY * 0.01), event.clientY);
+        return;
+      }
+      if (Math.abs(event.deltaX) <= Math.abs(event.deltaY)) return; // up and down still scrolls the page
+      event.preventDefault();
+      pushed += event.deltaX;
+      window.clearTimeout(settle);
+      settle = window.setTimeout(() => {
+        moveView((pushed / Math.max(1, host.clientWidth)) * RANGE_MS[state.range]!);
+        pushed = 0;
+      }, 120);
+    },
+    { passive: false },
+  );
+}
 
 for (const button of document.querySelectorAll<HTMLButtonElement>('[data-unit]')) {
   button.addEventListener('click', () => {

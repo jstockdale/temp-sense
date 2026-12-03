@@ -311,6 +311,21 @@ no login. Readings are read-only; anyone on your network can also change a
 sensor's name, location and mode and press its mode's buttons (start a timer,
 mark it done), because that is what the page does.
 
+The chart covers the last 1, 3, 6, 12 or 24 hours, or 3, 7 or 30 days.
+
+- **Moving through time.** "Earlier" and "Later" step through older readings
+  half a chart at a time; dragging the chart sideways, or a sideways scroll on
+  a trackpad, moves it by as much as it is pushed. While the chart shows the
+  past it stops updating, the "Live" chip beside the buttons turns into an
+  amber "Paused", and the chart's subtitle says which stretch is on screen.
+  Clicking "Paused" goes back to live. The big numbers and the mode panel
+  always show the present.
+- **Zooming the temperature axis.** The axis fits everything in view by
+  itself. To look closely at a small change with a tall event in the same
+  chart, pinch the chart with two fingers, hold Ctrl and scroll, or use the
+  "−" and "+" buttons in the chart's corner; "Fit", or a double-click on the
+  chart, puts it back.
+
 To try the page without a sensor:
 
 - `npm run sim` serves a made-up sensor on port 8081;
@@ -434,10 +449,11 @@ restarts the brew from now, "Not heating" and "Cancel" clear a wrong guess.
 
 What to know about how far to trust it:
 
-- It was built from **one recorded run** (2026-12-02; the recording is the
-  test fixture). On that run it placed the boil 6 s after the person at the
-  stove called it and the pour within a second of their message. Other
-  kettles, burners, fill levels and sensor positions have not been tried.
+- It was built from **three recorded runs** of one kettle on one burner
+  (2026-12-02 and 03; the recordings are the test fixtures). On the first it
+  placed the boil 6 s after the person at the stove called it and the pour
+  within a second of their message. Other kettles, burners and fill levels
+  have not been tried, and only two sensor positions.
 - The time-to-boil estimate aims at the reading this kettle boiled at last
   time, and that reading depends on how much of the sensor's view the kettle
   fills. **Moving the sensor or the kettle changes it**: after the sensor was
@@ -459,9 +475,11 @@ What to know about how far to trust it:
   checking", because half a minute of one number cannot tell a burner from
   someone leaning in. The guess is dropped if the reading falls back or stops
   climbing, and only becomes a recorded "burner lit" after two minutes of
-  steady climb. So a warm hand moving into view can make "Heating" flash for
-  10 to 20 s (it did twice in the half-hour handling recording), but it never
-  starts a cycle or a timer.
+  steady climb. A burner under a kettle only goes up, so two readings well
+  below the highest so far, or half a minute with every reading within a few
+  tenths of a degree, drop the guess at once. So a warm hand moving into view
+  can make "Heating" flash for 10 to 20 s (it did twice in the half-hour
+  handling recording), but it never starts a cycle or a timer.
 
 ## Using the readings
 
@@ -739,13 +757,17 @@ npm run test:firmware
 
 `npm test` covers the BTHome decoder, USB line parsing, de-duplication,
 history bucketing and retention, the HTTP API including the event stream, the
-MQTT bridge against a real in-process broker, and Coffee mode. Coffee mode is
-tested against two real recordings in `test/fixtures`: a full kettle run, where
-it must find each step close to when the person at the stove called it, and
-half an hour of the sensor being handled, where it must find nothing. `test:firmware` compiles
-the firmware's checksum, temperature conversion and BTHome encoder on the PC
-and checks them against the worked examples in the Melexis datasheet and the
-BTHome format page.
+MQTT bridge against a real in-process broker, the recovery of missed readings
+from later broadcasts, and Coffee mode. Coffee mode is tested against real
+recordings in `test/fixtures`: three kettle runs, where it must find each step
+close to when the person at the stove called it (the third after the sensor
+had been moved and switched on late); half an hour of the sensor being
+handled, and a hand at the kettle, where it must find nothing; and a frying
+pan, from which it must learn nothing. `electric-kettle-1.csv` is an electric
+kettle at the edge of the sensor's view, kept for a mode that does not exist
+yet. `test:firmware` compiles the firmware's checksum, temperature conversion,
+broadcast builder and settings parser on the PC and checks them against the
+worked examples in the Melexis datasheet and the BTHome format page.
 
 ## Sources
 

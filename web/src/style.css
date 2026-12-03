@@ -833,3 +833,93 @@ dialog form {
 .check input:disabled {
   opacity: 0.55;
 }
+
+/* The row above the chart: ranges on the left; moving through time and the
+   live chip together on the right. */
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.filters-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.segmented button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.segmented button:disabled:hover {
+  background: none;
+}
+
+/* "Live" or "Paused". The same width either way, so the buttons beside it
+   never move under the pointer. */
+.live-chip {
+  min-width: 7.5em;
+  min-height: 36px;
+  padding: 6px 14px;
+  font: inherit;
+  text-align: center;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-2);
+}
+.live-chip[data-live='true']::before {
+  content: '';
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 8px;
+  background: var(--good);
+}
+/* Scrolled back: impossible to miss, and it is the way back. */
+.live-chip[data-live='false'] {
+  background: var(--warning);
+  border-color: var(--warning);
+  color: var(--ink);
+  font-weight: 600;
+  cursor: pointer;
+}
+.live-chip[data-live='false']::before {
+  content: '\275A\275A';
+  margin-right: 8px;
+  font-size: 0.8em;
+}
+.chart-wrap[data-paused='true'] {
+  outline: 2px solid var(--warning);
+  outline-offset: 4px;
+  border-radius: 6px;
+}
+
+/* The chart takes sideways drags and two-finger pinches itself, and leaves
+   up-and-down swipes to scroll the page. The plot slides inside its frame
+   while it is dragged. */
+.chart {
+  overflow: hidden;
+  touch-action: pan-y;
+}
+.chart[data-dragging='true'] {
+  cursor: grabbing;
+}
+
+/* Zooming the temperature axis. "Fit" lights up while the axis is zoomed. */
+.yzoom {
+  margin-left: auto;
+  margin-right: 12px;
+}
+.yzoom button {
+  min-width: 36px;
+  min-height: 30px;
+  padding: 4px 10px;
+}
+.yzoom[data-zoomed='true'] #y-fit {
+  background: var(--warning);
+  color: var(--ink);
+  font-weight: 600;
+}

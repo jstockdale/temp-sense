@@ -122,15 +122,23 @@ async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
 
 export const fetchSensors = (): Promise<SensorJson[]> => getJson('/api/sensors');
 
-export function fetchHistory(sensorId: string, range: string, points: number, signal?: AbortSignal): Promise<HistoryJson> {
-  const query = new URLSearchParams({ sensor: sensorId, range, points: String(points) });
+/** A stretch of time to ask for: a range ending now ("3h"), or fixed ends in milliseconds since the epoch. */
+export type When = string | { from: number; to: number };
+
+/** The query parameters that pick out `when`. */
+export function whenParams(when: When): Record<string, string> {
+  return typeof when === 'string' ? { range: when } : { from: String(when.from), to: String(when.to) };
+}
+
+export function fetchHistory(sensorId: string, when: When, points: number, signal?: AbortSignal): Promise<HistoryJson> {
+  const query = new URLSearchParams({ sensor: sensorId, ...whenParams(when), points: String(points) });
   return getJson(`/api/history?${query}`, signal);
 }
 
 export const fetchModes = (): Promise<ModeInfoJson[]> => getJson('/api/modes');
 
-export function fetchEvents(sensorId: string, range: string, signal?: AbortSignal): Promise<EventJson[]> {
-  return getJson(`/api/sensors/${encodeURIComponent(sensorId)}/events?range=${range}`, signal);
+export function fetchEvents(sensorId: string, when: When, signal?: AbortSignal): Promise<EventJson[]> {
+  return getJson(`/api/sensors/${encodeURIComponent(sensorId)}/events?${new URLSearchParams(whenParams(when))}`, signal);
 }
 
 async function sendJson<T>(method: string, url: string, body: unknown): Promise<T> {

@@ -73,11 +73,23 @@ export interface Marker {
   label: string;
 }
 
+/** The temperature axis that fits readings from `min` to `max`: room above and below, and never a span so small that sensor noise fills the plot. */
+function fitRange(min: number, max: number): [number, number] {
+  if (!Number.isFinite(min) || !Number.isFinite(max)) return [0, 1];
+  const span = Math.max(max - min, 2);
+  const middle = (max + min) / 2;
+  return [middle - span * 0.58, middle + span * 0.58];
+}
+
 export class HistoryChart {
   private plot: uPlot | null = null;
   private data: ChartData | null = null;
   private unit: Unit = 'C';
   private markers: Marker[] = [];
+  /** The temperature axis as the person has zoomed it, or null while it fits the data by itself. */
+  private manualY: { min: number; max: number } | null = null;
+  /** Called when the temperature axis becomes zoomed or goes back to fitting by itself. */
+  onZoomChange: ((zoomed: boolean) => void) | null = null;
   private readonly dots: HTMLElement[];
   private readonly observer: ResizeObserver;
 
@@ -108,6 +120,8 @@ export class HistoryChart {
   }
 
   set(data: ChartData, unit: Unit, markers: Marker[] = []): void {
+    // A zoom is in degrees of one unit; it means nothing in the other.
+    if (unit !== this.unit && this.manualY) this.setManualY(null);
     this.data = data;
     this.unit = unit;
     this.markers = markers;
@@ -115,10 +129,92 @@ export class HistoryChart {
       this.plot.batch(() => {
         this.plot!.setData(data.columns, false);
         this.plot!.setScale('x', { min: data.from, max: data.to });
+        if (this.manualY) this.plot!.setScale('y', this.manualY);
       });
     } else {
       this.rebuild();
     }
+  }
+
+  /** True while the temperature axis is zoomed by hand. */
+  get zoomed(): boolean {
+    return this.manualY !== null;
+  }
+
+  /**
+   * Zooms the temperature axis by `factor` (above 1 zooms in) about the
+   * temperature at `clientY` on the screen. Without a `clientY` it zooms
+   * about the newest reading, or the middle if that is out of view: the
+   * usual wish is a closer look at what is happening now, with a taller
+   * event earlier in the chart allowed to run off the top.
+   */
+  zoomY(factor: number, clientY?: number): void {
+    const plot = this.plot;
+    // The zoom last asked for, if any: the plot applies a change a moment
+    // later, so its own figures lag behind a quick run of steps.
+    const scale = this.manualY ?? plot?.scales.y;
+    if (!plot || !scale || scale.min == null || scale.max == null || !(factor > 0)) return;
+    const min = scale.min;
+    const max = scale.max;
+    let anchor = (min + max) / 2;
+    if (clientY !== undefined) {
+      const value = plot.posToVal(clientY - plot.over.getBoundingClientRect().top, 'y');
+      if (Number.isFinite(value)) anchor = Math.min(max, Math.max(min, value));
+    } else {
+      const newest = this.newestObject();
+      if (newest !== null && newest > min && newest < max) anchor = newest;
+    }
+    // From a fifth of a degree up to a few thousand: beyond either there is nothing to see.
+    const span = Math.min(4000, Math.max(0.2, (max - min) / factor));
+    const below = (anchor - min) / (max - min);
+    this.setManualY({ min: anchor - span * below, max: anchor + span * (1 - below) });
+  }
+
+  /** Slides the zoomed temperature axis by `pixels` of the chart's height (positive moves the lines down). */
+  panY(pixels: number): void {
+    const plot = this.plot;
+    if (!plot || !this.manualY || plot.over.clientHeight === 0) return;
+    const shift = ((this.manualY.max - this.manualY.min) * pixels) / plot.over.clientHeight;
+    this.setManualY({ min: this.manualY.min + shift, max: this.manualY.max + shift });
+  }
+
+  /** Back to fitting everything in view. */
+  resetY(): void {
+    this.setManualY(null);
+  }
+
+  private newestObject(): number | null {
+    const values = this.data?.columns[1];
+    if (!values) return null;
+    for (let i = values.length - 1; i >= 0; i--) {
+      const value = values[i];
+      if (typeof value === 'number') return value;
+    }
+    return null;
+  }
+
+  private setManualY(range: { min: number; max: number } | null): void {
+    const was = this.manualY !== null;
+    this.manualY = range;
+    if (this.plot) {
+      if (range) {
+        this.plot.setScale('y', range);
+      } else {
+        // Hand the axis back: give it the extremes of what is drawn and let the usual padding apply.
+        let low = Infinity;
+        let high = -Infinity;
+        for (const column of (this.data?.columns ?? []).slice(1)) {
+          for (const value of column) {
+            if (typeof value !== 'number') continue;
+            low = Math.min(low, value);
+            high = Math.max(high, value);
+          }
+        }
+        const [min, max] = fitRange(low, high);
+        this.plot.setScale('y', { min, max });
+      }
+    }
+    if (was !== (range !== null)) this.onZoomChange?.(range !== null);
   }
 
   private rebuild(): void {
@@ -147,12 +243,7 @@ export class HistoryChart {
         x: { time: true, min: this.data.from, max: this.data.to },
         y: {
           // Room above and below, and never a span so small that sensor noise fills the plot.
-          range: (_plot, min, max) => {
-            if (!Number.isFinite(min) || !Number.isFinite(max)) return [0, 1];
-            const span = Math.max(max - min, 2);
-            const middle = (max + min) / 2;
-            return [middle - span * 0.58, middle + span * 0.58];
-          },
+          range: (_plot, min, max) => (this.manualY ? [this.manualY.min, this.manualY.max] : fitRange(min, max)),
         },
       },
       axes: [
@@ -174,6 +265,13 @@ export class HistoryChart {
       hooks: {
         draw: [(plot) => this.drawMarkers(plot), (plot) => this.drawEnds(plot, colors)],
         setCursor: [(plot) => this.showReadout(plot, colors)],
+        // For anything outside that wants to know what the axis shows (and for tests).
+        setScale: [
+          (plot, key) => {
+            const y = plot.scales.y;
+            if (key === 'y' && y?.min != null && y.max != null) this.host.dataset.yRange = `${y.min.toFixed(2)},${y.max.toFixed(2)}`;
+          },
+        ],
       },
     };
     this.plot = new uPlot(options, this.data.columns, this.host);
