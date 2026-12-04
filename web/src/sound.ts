@@ -14,6 +14,10 @@
 // a minute in a tab that has been in the background for a while, which is
 // exactly where this page is when the kettle boils.
 //
+// Any of them can be set to "None", for someone who wants only some of them.
+// With every one set to None there is nothing to hear whatever the switch
+// says, and the panel's button says so (soundState).
+//
 // Sound is on unless the person has switched it off, and the choice is kept
 // from one load of the page to the next. Browsers only let a page make sound
 // once the person has tapped or typed something on it, so after a reload the
@@ -205,21 +209,37 @@ export const SOUNDS: Record<SoundName, { label: string; versions: Version[] }> =
 };
 
 const choiceKey = (name: SoundName): string => `${KEY}.${name}`;
+/** The choice that switches one sound off. */
+export const NONE = 'none';
+/** Choices made where they cannot be stored (private browsing): kept until the page is closed. */
+const unsaved = new Map<SoundName, string>();
 
-/** The id of the version in use for a sound. */
+/** The id of the version in use for a sound, or NONE if it has been switched off. */
 export function chosen(name: SoundName): string {
-  let stored: string | null = null;
+  let stored: string | null = unsaved.get(name) ?? null;
   try {
-    stored = localStorage.getItem(choiceKey(name));
+    stored ??= localStorage.getItem(choiceKey(name));
   } catch {
     // Private browsing: the first version.
   }
   const versions = SOUNDS[name].versions;
-  return versions.some((v) => v.id === stored) ? stored! : versions[0]!.id;
+  return stored === NONE || versions.some((v) => v.id === stored) ? stored! : versions[0]!.id;
 }
 
-function versionOf(name: SoundName, id = chosen(name)): Version {
+/** The version to play for a sound, or null if that sound is switched off. */
+function versionOf(name: SoundName, id = chosen(name)): Version | null {
+  if (id === NONE) return null;
   return SOUNDS[name].versions.find((v) => v.id === id) ?? SOUNDS[name].versions[0]!;
+}
+
+/**
+ * What the panel's Sound button should say. "none": every sound is set to
+ * None, so nothing will be heard whichever way the switch is. Otherwise the
+ * switch: "on" or "off".
+ */
+export function soundState(): 'on' | 'off' | 'none' {
+  if ((Object.keys(SOUNDS) as SoundName[]).every((name) => chosen(name) === NONE)) return 'none';
+  return soundWanted() ? 'on' : 'off';
 }
 
 /** True when a sound would actually be heard: switched on, and the browser has let the sound system start. */
@@ -229,24 +249,31 @@ function soundOn(): boolean {
 
 /** Plays a sound in its chosen version, `times` times over. Silent if sound is off. */
 function play(name: SoundName, times = 1, loudness = 0.3): void {
-  if (!soundOn() || !context) return;
+  const version = versionOf(name);
+  if (!soundOn() || !context || !version) return;
   let at = context.currentTime;
-  for (let i = 0; i < times; i++) at += versionOf(name).play(at, loudness);
+  for (let i = 0; i < times; i++) at += version.play(at, loudness);
 }
 
 /**
  * Plays one version of a sound because the person tapped it in the Edit
  * dialog, whether or not sound is switched on, and makes it the one in use.
+ * NONE plays nothing and switches that sound off. If the sound is repeating
+ * at the time, the next keepRinging call takes up the change.
  */
 export async function choose(name: SoundName, id: string): Promise<void> {
+  unsaved.set(name, id);
   try {
     localStorage.setItem(choiceKey(name), id);
+    unsaved.delete(name);
   } catch {
     // Private browsing: the choice lasts until the page is closed.
   }
+  const version = versionOf(name, id);
+  if (!version) return;
   context ??= new AudioContext();
   await context.resume();
-  versionOf(name, id).play(context.currentTime, 0.3);
+  version.play(context.currentTime, 0.3);
 }
 
 /** Switches sound on or off and remembers it. Call from a click. Returns whether sound can now be heard. */
@@ -280,8 +307,8 @@ export interface Cadence {
 
 /** How far ahead repeats are queued, in seconds. */
 const AHEAD = 30;
-/** The repeating sound now queued: which one, its volume control, and when its next ring is due on the sound clock. */
-let ringing: { key: string; bus: GainNode; nextAt: number } | null = null;
+/** The repeating sound now queued: which one, in which version, its volume control, and when its next ring is due on the sound clock. */
+let ringing: { key: string; version: string; bus: GainNode; nextAt: number } | null = null;
 
 /**
  * Keeps a sound repeating. Call it as often as you like while the sound is
@@ -292,15 +319,22 @@ let ringing: { key: string; bus: GainNode; nextAt: number } | null = null;
  * ringing. `cadence` gives the pattern at a time since it began, or null once
  * it is over; `sinceMs` is how long ago it began; a new one waits
  * `firstAfterMs` before its first ring.
+ *
+ * A sound set to None does not ring, and stops at once if it was ringing. A
+ * sound changed to another version while it rings carries on in the new one
+ * from its next turn (the Edit dialog has just played it once).
  */
 export function keepRinging(key: string, name: SoundName, cadence: (sinceMs: number) => Cadence | null, sinceMs: number, firstAfterMs = 0): void {
-  if (!soundOn() || !context) return stopRinging();
+  const version = versionOf(name);
+  if (!soundOn() || !context || !version) return stopRinging();
   const now = context.currentTime;
-  if (ringing?.key !== key) {
+  if (ringing?.key !== key || ringing.version !== version.id) {
+    const changed = ringing?.key === key;
     stopRinging();
     const bus = context.createGain();
     bus.connect(out());
-    ringing = { key, bus, nextAt: now + firstAfterMs / 1000 };
+    const wait = changed ? (cadence(sinceMs)?.everyMs ?? 0) : firstAfterMs;
+    ringing = { key, version: version.id, bus, nextAt: now + wait / 1000 };
   }
   // After a long sleep, carry on from now: not all the missed rings at once.
   if (ringing.nextAt < now) ringing.nextAt = now;
@@ -310,7 +344,7 @@ export function keepRinging(key: string, name: SoundName, cadence: (sinceMs: num
       const pattern = cadence(sinceMs + (ringing.nextAt - now) * 1000);
       if (!pattern) break;
       let at = ringing.nextAt;
-      for (let i = 0; i < pattern.times; i++) at += versionOf(name).play(at, pattern.loudness);
+      for (let i = 0; i < pattern.times; i++) at += version.play(at, pattern.loudness);
       ringing.nextAt += pattern.everyMs / 1000;
     }
   } finally {

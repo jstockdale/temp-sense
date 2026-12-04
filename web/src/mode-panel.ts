@@ -10,8 +10,12 @@ export type Action = 'pour' | 'pressed' | 'done' | 'reset' | 'sound';
 
 export interface PanelHost {
   act(sensorId: string, action: Action): void;
-  /** Whether sound is switched on (the person's choice, kept between loads). */
-  soundOn(): boolean;
+  /**
+   * What the Sound button should say: switched "on" or "off" (the person's
+   * choice, kept between loads), or "none" when every sound has been set to
+   * None, so that nothing would be heard either way.
+   */
+  soundState(): 'on' | 'off' | 'none';
 }
 
 interface Button {
@@ -274,10 +278,13 @@ export class ModePanel {
     this.note.dataset.kind = content.note?.kind ?? 'info';
     this.noteText.textContent = content.note?.text ?? '';
     if (this.sound) {
-      // The label is the state it is in, not what a tap would do; the green outline says the same.
-      const on = this.owner.soundOn();
-      this.sound.textContent = on ? 'Sound on' : 'Sound off';
-      this.sound.setAttribute('aria-pressed', String(on));
+      // The label is the state it is in, not what a tap would do; the outline
+      // says the same: green for on, amber where every sound is set to None
+      // (a tap then opens the sounds in the Edit dialog).
+      const sound = this.owner.soundState();
+      this.sound.textContent = sound === 'on' ? 'Sound on' : sound === 'off' ? 'Sound off' : 'All sounds off';
+      this.sound.setAttribute('aria-pressed', String(sound === 'on'));
+      this.sound.dataset.state = sound;
     }
   }
 

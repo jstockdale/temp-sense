@@ -457,6 +457,13 @@ device uses. The table describes the first of each:
 | Three rising notes | still waiting to be pressed: every 5 s for the first minute, then twice over and louder every 4 s until five minutes, then twice every 20 s until the hub closes the cycle by itself at ten minutes |
 | Low and high in turn, harsh | heating far faster than usual: probably an empty kettle. Every 5 s while it lasts |
 
+Any of the five can be set to "None" in the same place, for a household
+that wants only some of them; a sound that is ringing stops at once. With
+all five set to None nothing can be heard whichever way the switch is, so
+the panel's button reads "All sounds off" with an amber outline, and a tap
+on it opens the Edit dialog at the list of sounds. A click on the dimmed
+page outside the Edit dialog closes it, as Cancel does.
+
 The repeating sounds are queued on the browser's audio clock half a minute
 ahead and topped up on every message from the hub, so they keep time in a
 background tab, where browsers run a page's own timers as seldom as once a

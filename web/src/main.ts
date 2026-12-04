@@ -14,7 +14,7 @@ import {
 import { formatTime, gapThreshold, HistoryChart, toChartData, type Marker } from './chart.js';
 import { ModePanel, type Action, type PanelHost } from './mode-panel.js';
 import {
-  alarmCadence, boilCadence, brewChime, choose, chosen, fanfare, keepRinging, pressCadence, setSound, soundWanted, SOUNDS,
+  alarmCadence, boilCadence, brewChime, choose, chosen, fanfare, keepRinging, NONE, pressCadence, setSound, soundState, soundWanted, SOUNDS,
   stopRinging, type SoundName,
 } from './sound.js';
 import { formatAge, formatBucket, formatClock, formatSpan, formatTemperature, parseSteep, type Unit } from './units.js';
@@ -112,10 +112,13 @@ function shownSensor(): SensorJson | null {
 // ---------------------------------------------------------------- shared
 
 const panelHost: PanelHost = {
-  soundOn: soundWanted,
+  soundState,
   act(sensorId: string, action: Action): void {
     if (action === 'sound') {
-      void setSound(!soundWanted()).then(render);
+      // With every sound set to None the switch would change nothing that
+      // can be heard: go to where the sounds are chosen instead.
+      if (soundState() === 'none') openSettings(true);
+      else void setSound(!soundWanted()).then(render);
       return;
     }
     sendCommand(sensorId, action)
@@ -718,22 +721,30 @@ $('ranges').addEventListener('click', (event) => {
   void loadHistory();
 });
 
-// The Edit dialog's sounds: a row for each, with its versions. Tapping one
-// plays it and makes it the one in use on this device.
+// The Edit dialog's sounds: a row for each, with its versions and "None".
+// Tapping a version plays it and makes it the one in use on this device;
+// None switches that sound off. Either takes effect at once, on a sound that
+// is repeating too, and the panel's Sound button follows.
 {
   const host = $('sound-choices');
+  const chose = (): void => {
+    $('sound-none-note').hidden = soundState() !== 'none';
+    updateRinging();
+    render();
+  };
+  $('sound-none-note').hidden = soundState() !== 'none';
   for (const name of Object.keys(SOUNDS) as SoundName[]) {
     const row = make('div', 'sound-row');
     row.append(make('span', 'sound-name', SOUNDS[name].label));
     const group = make('div', 'segmented');
     group.setAttribute('role', 'group');
     group.setAttribute('aria-label', SOUNDS[name].label);
-    for (const version of SOUNDS[name].versions) {
+    for (const version of [...SOUNDS[name].versions, { id: NONE, label: 'None' }]) {
       const button = make('button', '', version.label);
       button.type = 'button';
       button.setAttribute('aria-pressed', String(chosen(name) === version.id));
       button.addEventListener('click', () => {
-        void choose(name, version.id);
+        void choose(name, version.id).then(chose);
         for (const other of group.querySelectorAll('button')) other.setAttribute('aria-pressed', String(other === button));
       });
       group.append(button);
@@ -894,7 +905,10 @@ $<HTMLSelectElement>('mode-select').addEventListener('change', (event) => {
 
 // Settings dialog: name, location, what it watches, and the brew time.
 const dialog = $<HTMLDialogElement>('settings-dialog');
-$('edit-button').addEventListener('click', () => {
+$('edit-button').addEventListener('click', () => openSettings());
+
+/** Opens the Edit dialog for the sensor on screen; `atSounds` brings its list of sounds into view. */
+function openSettings(atSounds = false): void {
   const sensor = shownSensor();
   if (!sensor) return;
   $<HTMLInputElement>('field-name').value = sensor.name;
@@ -926,7 +940,41 @@ $('edit-button').addEventListener('click', () => {
         : "Plug the sensor into the hub's USB port to change these.";
   $('settings-error').hidden = true;
   dialog.showModal();
-});
+  if (atSounds) {
+    // The sounds are at the foot of a dialog taller than most screens: bring
+    // them to the top of it, and put the focus on them, not on the name
+    // field (which would bring up a tablet's keyboard over them).
+    // Two frames on, not at once: a dialog that has just opened is laid out
+    // again in its first frame, and a scroll made before that is undone
+    // (seen in Firefox: it ended up 92 px down, not at the sounds).
+    const sounds = document.querySelector<HTMLElement>('.sound-fields')!;
+    sounds.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        dialog.scrollTo({ top: dialog.scrollTop + sounds.getBoundingClientRect().top - dialog.getBoundingClientRect().top - 12, behavior: 'instant' });
+      }),
+    );
+  }
+}
+
+// A press and release both outside the dialog, on the dimmed page, dismiss
+// it as Cancel does. (Both: a drag that starts in a field and ends outside,
+// selecting text, must not.) The dimmed page counts as the dialog itself for
+// clicks, so it is told apart by where the pointer is.
+{
+  const outside = (event: MouseEvent): boolean => {
+    const box = dialog.getBoundingClientRect();
+    return event.target === dialog && (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom);
+  };
+  let pressedOutside = false;
+  dialog.addEventListener('pointerdown', (event) => {
+    pressedOutside = outside(event);
+  });
+  dialog.addEventListener('click', (event) => {
+    if (pressedOutside && outside(event)) dialog.close();
+    pressedOutside = false;
+  });
+}
 $('settings-cancel').addEventListener('click', () => dialog.close());
 $('settings-form').addEventListener('submit', (event) => {
   event.preventDefault();

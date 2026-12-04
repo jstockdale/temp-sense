@@ -952,7 +952,11 @@ dialog form {
 }
 
 /* "Sound on" / "Sound off" names the state it is in. On gets the green
-   outline that "Fit" and "Live" use for "this is active". */
+   outline that "Fit" and "Live" use for "this is active". "All sounds off"
+   (every sound set to None) gets the amber one "Fit" uses for "not as usual". */
 .mp-sound[aria-pressed='true'] {
   box-shadow: inset 0 0 0 2px var(--good);
+}
+.mp-sound[data-state='none'] {
+  box-shadow: inset 0 0 0 2px var(--warning);
 }
