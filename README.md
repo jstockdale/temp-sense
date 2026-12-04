@@ -447,6 +447,13 @@ device uses. The table describes the first of each:
 | Three rising notes | still waiting to be pressed: every 5 s for the first minute, then twice over and louder every 4 s until five minutes, then twice every 20 s until the hub closes the cycle by itself at ten minutes |
 | Low and high in turn, harsh | heating far faster than usual: probably an empty kettle. Every 5 s while it lasts |
 
+The repeating sounds are queued on the browser's audio clock half a minute
+ahead and topped up on every message from the hub, so they keep time in a
+background tab, where browsers run a page's own timers as seldom as once a
+minute. They still need the page open somewhere with sound allowed: after a
+reload the browser holds sound back until the page is tapped, and the Sound
+button says "Tap for sound" until then.
+
 An empty kettle is recognised by how fast the reading climbs: with nothing
 to soak up the heat it rose 7 to 11 °C a minute, against 2.4 with water. Once
 the usual climb is known from a boil, a climb of two and a half times that or

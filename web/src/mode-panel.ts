@@ -11,6 +11,8 @@ export type Action = 'pour' | 'pressed' | 'done' | 'reset' | 'sound';
 export interface PanelHost {
   act(sensorId: string, action: Action): void;
   soundOn(): boolean;
+  /** Sound is switched on, but the browser wants a tap on the page before it allows any (after every reload). */
+  soundWaiting(): boolean;
 }
 
 interface Button {
@@ -256,7 +258,11 @@ export class ModePanel {
     this.noteText.textContent = content.note?.text ?? '';
     if (this.sound) {
       const on = this.owner.soundOn();
-      this.sound.textContent = on ? 'Sound on' : 'Sound off';
+      const waiting = !on && this.owner.soundWaiting();
+      // "Sound off" here would be wrong twice over: it is switched on, and it
+      // would stay silent through a boil with nothing to say why.
+      this.sound.textContent = on ? 'Sound on' : waiting ? 'Tap for sound' : 'Sound off';
+      this.sound.dataset.waiting = String(waiting);
       this.sound.setAttribute('aria-pressed', String(on));
     }
   }

@@ -13,7 +13,10 @@ import {
 } from './api.js';
 import { formatTime, gapThreshold, HistoryChart, toChartData, type Marker } from './chart.js';
 import { ModePanel, type Action, type PanelHost } from './mode-panel.js';
-import { alarm, boilCadence, boilChime, brewChime, chime, choose, chosen, fanfare, pressCadence, setSound, soundOn, SOUNDS, type SoundName } from './sound.js';
+import {
+  alarmCadence, boilCadence, brewChime, choose, chosen, fanfare, keepRinging, pressCadence, setSound, soundOn, soundWaiting, SOUNDS,
+  stopRinging, type SoundName,
+} from './sound.js';
 import { formatAge, formatBucket, formatClock, formatSpan, formatTemperature, parseSteep, type Unit } from './units.js';
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -77,11 +80,8 @@ const state = {
   connected: false,
   /** The last mode state seen for each sensor, to notice "press now" arriving. */
   lastState: new Map<string, string>(),
-  lastChime: 0,
-  lastBoilChime: 0,
   /** When this page first saw each sensor's kettle boiling (the boil sound counts from here). */
   boilSeen: new Map<string, number>(),
-  lastAlarm: 0,
 };
 
 const hubNow = (): number => Date.now() + state.clockOffset;
@@ -113,6 +113,7 @@ function shownSensor(): SensorJson | null {
 
 const panelHost: PanelHost = {
   soundOn,
+  soundWaiting,
   act(sensorId: string, action: Action): void {
     if (action === 'sound') {
       void setSound(!soundOn()).then(render);
@@ -177,19 +178,14 @@ function noteSensor(sensor: SensorJson): void {
   const before = state.lastState.get(sensor.id);
   state.lastState.set(sensor.id, now);
   if (now === 'press' && before !== undefined && before !== 'press') {
-    // Time to press: the fanfare once, then the repeating chime takes over (tick).
-    state.lastChime = Date.now();
+    // Time to press: the fanfare once, then the repeating chime takes over (updateRinging).
     fanfare();
   } else if (now === 'steeping' && before === 'pouring') {
     brewChime();
   }
   // A step in the cycle just happened: fetch its marker for the chart.
   if (before !== undefined && before !== now && sensor.id === shownSensor()?.id) void loadHistory();
-}
-
-function ring(times = 1, loudness?: number): void {
-  state.lastChime = Date.now();
-  chime(times, loudness);
+  updateRinging();
 }
 
 function make<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] {
@@ -317,20 +313,22 @@ function renderAge(sensor: SensorJson | null): void {
   $('age-value').textContent = sensor ? ageOf(sensor) : '–';
   // Which links delivered something within half a minute of the newest reading.
   const parts: string[] = [];
+  let complete: string | null = null;
   if (sensor?.latest) {
     const recent = (source: string): boolean => {
       const heard = sensor.heard[source];
       return heard !== undefined && sensor.latest!.time_ms - Date.parse(heard) < 30_000;
     };
     if (recent('ble')) {
-      let text = sensor.rssi === null ? 'Bluetooth' : `Bluetooth ${sensor.rssi} dBm`;
-      // Once there is a minute of readings to judge by, say how complete they are.
+      parts.push(sensor.rssi === null ? 'Bluetooth' : `Bluetooth ${sensor.rssi} dBm`);
+      // Once there is a minute of readings to judge by, say how complete they are, on a line of its own.
       const delivery = sensor.delivery;
       if (delivery && delivery.window_s >= 60) {
-        text += `, ${Math.floor(delivery.percent)}% of readings`;
-        if (delivery.filled > 0) text += ` (${Math.round((100 * delivery.filled) / delivery.received)}% recovered)`;
+        complete = `${Math.floor(delivery.percent)}% of readings`;
+        // Those that only arrived inside a later broadcast, if that is 1% or more.
+        const recovered = delivery.received > 0 ? Math.round((100 * delivery.filled) / delivery.received) : 0;
+        if (recovered >= 1) complete += ` (${recovered}% recovered)`;
       }
-      parts.push(text);
     }
     if (recent('serial')) parts.push('USB');
     if (recent('sim')) parts.push('Simulated');
@@ -340,6 +338,7 @@ function renderAge(sensor: SensorJson | null): void {
   const exact = seconds !== null && seconds < freshFor(sensor!) ? `${Math.round(seconds)} s ago` : null;
   const via = parts.length > 0 ? `${exact ? 'via' : 'Via'} ${parts.join(' and ')}` : null;
   $('link-note').textContent = [exact, via].filter((part) => part !== null).join(' · ') || ' ';
+  $('delivery-note').textContent = complete ?? '\u00a0';
 }
 
 /** The stretch the chart should show: a range ending now, or fixed ends once scrolled back. */
@@ -625,12 +624,23 @@ function render(): void {
   }
 }
 
-/** Once a second: countdowns, ages, and a repeated chime while a press is waiting. */
+/** Once a second: countdowns and ages. */
 function tick(): void {
   render();
-  // What needs saying out loud, most urgent first: an empty kettle on a lit
-  // burner, a press that is waiting (the longest-waiting one sets the pace),
-  // a kettle left boiling.
+  updateRinging();
+}
+
+/**
+ * Starts, keeps up or stops the sound that repeats. Called on every message
+ * from the hub as well as from the once-a-second timer, because the browser
+ * slows that timer to as little as once a minute while the page is in a
+ * background tab; the hub's messages still arrive on time.
+ *
+ * What needs saying out loud, most urgent first: an empty kettle on a lit
+ * burner, a press that is waiting (the longest-waiting one sets the pace), a
+ * boiling kettle.
+ */
+function updateRinging(): void {
   let waited = -1;
   let boiling = -1;
   let dry = false;
@@ -648,22 +658,16 @@ function tick(): void {
       state.boilSeen.delete(sensor.id);
     }
   }
-  const cadence = pressCadence(waited);
-  const boilRing = boilCadence(boiling);
-  // This runs about once a second, never exactly: "due" allows for that, so
-  // a sound meant for every 4 s does not come after 4 s one time and 5 the next.
-  const due = (last: number, everyMs: number): boolean => Date.now() - last >= everyMs - 400;
   if (dry) {
-    if (due(state.lastAlarm, 5_000)) {
-      state.lastAlarm = Date.now();
-      alarm();
-    }
-  } else if (cadence) {
-    if (due(state.lastChime, cadence.everyMs)) ring(cadence.times, cadence.loudness);
-  } else if (boilRing && due(state.lastBoilChime, boilRing.everyMs)) {
+    keepRinging('alarm', 'alarm', alarmCadence, 0);
+  } else if (pressCadence(waited)) {
+    // The fanfare plays first (noteSensor); the chime follows 5 s after the timer ran out.
+    keepRinging('press', 'waiting', pressCadence, waited, Math.max(0, 5_000 - waited));
+  } else if (boiling >= 0) {
     // A boiling kettle: ring at once, and keep ringing until someone sees to it.
-    state.lastBoilChime = Date.now();
-    boilChime(boilRing.times, boilRing.loudness);
+    keepRinging('boil', 'boil', boilCadence, boiling);
+  } else {
+    stopRinging();
   }
 }
 
@@ -676,6 +680,7 @@ function onReading(reading: ReadingJson): void {
   sensor.online = true;
   state.readingAt.set(sensor.id, performance.now());
   render();
+  updateRinging();
 }
 
 function connect(): void {

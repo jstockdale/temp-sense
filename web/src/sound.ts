@@ -8,6 +8,12 @@
 //   waiting   still waiting to be pressed (repeats, more often and louder with time)
 //   alarm     something is wrong: an empty kettle
 //
+// The sounds that repeat are queued on the sound system's own clock, half a
+// minute ahead, and topped up whenever the page hears from the hub. A page's
+// timers cannot be trusted with this: a browser runs them as seldom as once
+// a minute in a tab that has been in the background for a while, which is
+// exactly where this page is when the kettle boils.
+//
 // Browsers only let a page make sound after the person has tapped something
 // on it, so sound is off until they turn it on, and after a reload it comes
 // back with their next tap.
@@ -15,6 +21,8 @@
 const KEY = 'temp-sense.sound';
 let context: AudioContext | null = null;
 let output: AudioNode | null = null;
+/** Where notes go while a repeating sound is being queued: its own volume control, so it can be cut short. */
+let sink: AudioNode | null = null;
 
 /**
  * Where every sound goes: through a limiter, so that loud notes sounding
@@ -60,7 +68,7 @@ function note(at: number, frequency: number, length: number, loudness = 0.3, ove
     gain.gain.exponentialRampToValueAtTime(loudness * share, at + 0.012);
     // Higher overtones die away sooner, as they do on a real bell.
     gain.gain.exponentialRampToValueAtTime(0.0001, at + length / Math.sqrt(multiple));
-    oscillator.connect(gain).connect(out());
+    oscillator.connect(gain).connect(sink ?? out());
     oscillator.start(at);
     oscillator.stop(at + length + 0.05);
   }
@@ -80,7 +88,7 @@ function slide(at: number, from: number, to: number, length: number, loudness = 
   gain.gain.exponentialRampToValueAtTime(peak, at + 0.02);
   gain.gain.setValueAtTime(peak, at + length * 0.8);
   gain.gain.exponentialRampToValueAtTime(0.0001, at + length);
-  oscillator.connect(gain).connect(out());
+  oscillator.connect(gain).connect(sink ?? out());
   oscillator.start(at);
   oscillator.stop(at + length + 0.05);
 }
@@ -211,6 +219,11 @@ function versionOf(name: SoundName, id = chosen(name)): Version {
   return SOUNDS[name].versions.find((v) => v.id === id) ?? SOUNDS[name].versions[0]!;
 }
 
+/** True when sound is switched on but the browser is still waiting for a tap on the page before it allows any. */
+export function soundWaiting(): boolean {
+  return wanted() && context?.state !== 'running';
+}
+
 /** True when a sound would actually be heard. */
 export function soundOn(): boolean {
   return wanted() && context?.state === 'running';
@@ -245,23 +258,81 @@ export async function setSound(on: boolean): Promise<boolean> {
   } catch {
     // Private browsing: the choice lasts until the page is closed.
   }
-  if (!on) return false;
+  if (!on) {
+    stopRinging();
+    return false;
+  }
   context ??= new AudioContext();
   await context.resume();
   note(context.currentTime, 660, 0.25); // so the person hears that it works
   return context.state === 'running';
 }
 
-/** Still waiting to be pressed. */
-export const chime = (times = 1, loudness = 0.3): void => play('waiting', times, loudness);
 /** Time to press. */
 export const fanfare = (): void => play('press');
-/** The kettle is boiling. */
-export const boilChime = (times = 1, loudness = 0.4): void => play('boil', times, loudness);
 /** The pour was seen and the brew timer has started. */
 export const brewChime = (): void => play('brew');
-/** Something is wrong. */
-export const alarm = (): void => play('alarm');
+
+/** How a repeating sound goes at one moment: how often, how many times over, how loud. */
+export interface Cadence {
+  everyMs: number;
+  times: number;
+  loudness: number;
+}
+
+/** How far ahead repeats are queued, in seconds. */
+const AHEAD = 30;
+/** The repeating sound now queued: which one, its volume control, and when its next ring is due on the sound clock. */
+let ringing: { key: string; bus: GainNode; nextAt: number } | null = null;
+
+/**
+ * Keeps a sound repeating. Call it as often as you like while the sound is
+ * wanted (on every message from the hub, and on a timer): each call queues
+ * whatever rings are due in the next half minute and not queued yet.
+ *
+ * `key` names what is being rung for; a different key replaces what was
+ * ringing. `cadence` gives the pattern at a time since it began, or null once
+ * it is over; `sinceMs` is how long ago it began; a new one waits
+ * `firstAfterMs` before its first ring.
+ */
+export function keepRinging(key: string, name: SoundName, cadence: (sinceMs: number) => Cadence | null, sinceMs: number, firstAfterMs = 0): void {
+  if (!soundOn() || !context) return stopRinging();
+  const now = context.currentTime;
+  if (ringing?.key !== key) {
+    stopRinging();
+    const bus = context.createGain();
+    bus.connect(out());
+    ringing = { key, bus, nextAt: now + firstAfterMs / 1000 };
+  }
+  // After a long sleep, carry on from now: not all the missed rings at once.
+  if (ringing.nextAt < now) ringing.nextAt = now;
+  sink = ringing.bus;
+  try {
+    while (ringing.nextAt < now + AHEAD) {
+      const pattern = cadence(sinceMs + (ringing.nextAt - now) * 1000);
+      if (!pattern) break;
+      let at = ringing.nextAt;
+      for (let i = 0; i < pattern.times; i++) at += versionOf(name).play(at, pattern.loudness);
+      ringing.nextAt += pattern.everyMs / 1000;
+    }
+  } finally {
+    sink = null;
+  }
+}
+
+/** Stops the repeating sound, including the rings already queued. */
+export function stopRinging(): void {
+  if (!ringing) return;
+  const { bus } = ringing;
+  ringing = null;
+  if (!context) return;
+  // Faded over a few hundredths of a second: cutting a note dead makes a click.
+  bus.gain.setTargetAtTime(0, context.currentTime, 0.03);
+  window.setTimeout(() => bus.disconnect(), 1000);
+}
+
+/** An empty kettle: the alarm every 5 s for as long as it lasts. */
+export const alarmCadence = (): Cadence => ({ everyMs: 5_000, times: 1, loudness: 0.3 });
 
 /**
  * How the press chime repeats, `sinceMs` after the brew timer ran out. Hard
@@ -271,7 +342,7 @@ export const alarm = (): void => play('alarm');
  * (by then nobody is in the room, and it should not drive the next person
  * who walks in out again).
  */
-export function pressCadence(sinceMs: number): { everyMs: number; times: number; loudness: number } | null {
+export function pressCadence(sinceMs: number): Cadence | null {
   if (sinceMs < 0 || sinceMs >= 10 * 60_000) return null;
   if (sinceMs < 60_000) return { everyMs: 5_000, times: 1, loudness: 0.3 };
   if (sinceMs < 5 * 60_000) return { everyMs: 4_000, times: 2, loudness: 0.4 };
@@ -285,7 +356,7 @@ export function pressCadence(sinceMs: number): { everyMs: number; times: number;
  * for a minute, then twice every 8 s for as long as it boils (it does not
  * give up on a kettle that is boiling dry).
  */
-export function boilCadence(sinceMs: number): { everyMs: number; times: number; loudness: number } | null {
+export function boilCadence(sinceMs: number): Cadence | null {
   if (sinceMs < 0) return null;
   if (sinceMs < 60_000) return { everyMs: 4_000, times: 1, loudness: 0.4 };
   if (sinceMs < 2 * 60_000) return { everyMs: 3_000, times: 2, loudness: 0.6 };
