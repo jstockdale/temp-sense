@@ -14,9 +14,11 @@
 // a minute in a tab that has been in the background for a while, which is
 // exactly where this page is when the kettle boils.
 //
-// Browsers only let a page make sound after the person has tapped something
-// on it, so sound is off until they turn it on, and after a reload it comes
-// back with their next tap.
+// Sound is on unless the person has switched it off, and the choice is kept
+// from one load of the page to the next. Browsers only let a page make sound
+// once the person has tapped or typed something on it, so after a reload the
+// sound system is started at once if the browser allows it, and otherwise
+// with the first tap or key.
 
 const KEY = 'temp-sense.sound';
 let context: AudioContext | null = null;
@@ -42,11 +44,12 @@ function out(): AudioNode {
   return output;
 }
 
-function wanted(): boolean {
+/** Whether sound is switched on: the person's choice, on until they say otherwise. */
+export function soundWanted(): boolean {
   try {
-    return localStorage.getItem(KEY) === 'on';
+    return localStorage.getItem(KEY) !== 'off';
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -219,14 +222,9 @@ function versionOf(name: SoundName, id = chosen(name)): Version {
   return SOUNDS[name].versions.find((v) => v.id === id) ?? SOUNDS[name].versions[0]!;
 }
 
-/** True when sound is switched on but the browser is still waiting for a tap on the page before it allows any. */
-export function soundWaiting(): boolean {
-  return wanted() && context?.state !== 'running';
-}
-
-/** True when a sound would actually be heard. */
-export function soundOn(): boolean {
-  return wanted() && context?.state === 'running';
+/** True when a sound would actually be heard: switched on, and the browser has let the sound system start. */
+function soundOn(): boolean {
+  return soundWanted() && context?.state === 'running';
 }
 
 /** Plays a sound in its chosen version, `times` times over. Silent if sound is off. */
@@ -251,7 +249,7 @@ export async function choose(name: SoundName, id: string): Promise<void> {
   versionOf(name, id).play(context.currentTime, 0.3);
 }
 
-/** Call from a click. Returns whether sound is now on. */
+/** Switches sound on or off and remembers it. Call from a click. Returns whether sound can now be heard. */
 export async function setSound(on: boolean): Promise<boolean> {
   try {
     localStorage.setItem(KEY, on ? 'on' : 'off');
@@ -363,12 +361,21 @@ export function boilCadence(sinceMs: number): Cadence | null {
   return { everyMs: 8_000, times: 2, loudness: 0.6 };
 }
 
-// After a reload the choice is remembered, but the browser wants a tap first.
-if (wanted()) {
-  const resume = (): void => {
+/**
+ * Starts the sound system if sound is switched on and it is not running yet.
+ * Tried as the page loads, which the browser may refuse, and again on every
+ * tap and key, which it does not.
+ */
+function wake(): void {
+  if (!soundWanted()) return;
+  try {
     context ??= new AudioContext();
-    void context.resume();
-  };
-  window.addEventListener('pointerdown', resume, { once: true });
-  window.addEventListener('keydown', resume, { once: true });
+    if (context.state !== 'running') void context.resume().catch(() => undefined);
+  } catch {
+    // No sound system in this browser: the page works without.
+  }
 }
+
+wake();
+window.addEventListener('pointerdown', wake);
+window.addEventListener('keydown', wake);

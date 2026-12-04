@@ -424,8 +424,9 @@ it works out:
 | Step | How it is seen |
 |---|---|
 | Burner lit | the reading starts a steady climb |
-| Time to the boil | the climb's slope and what this kettle read at its last boil, checked against how long it usually takes |
-| Boiling | the climb stops and the reading sits flat |
+| Time to the boil | the climb's slope and what this kettle read at its last boil; how long it usually takes stands in only where there is no level to go by |
+| Coming to the boil | the reading is within 1 degC of where this kettle boiled last time, or its climb has slowed to half; shown in place of the countdown |
+| Boiling | the reading reaches the level this kettle boiled at last time; failing that, the climb slows near that level, or stops and the reading sits flat |
 | Burner off | a drop of a degree or two within one reading |
 | Pouring | a jump of several degrees within one reading as the kettle is lifted |
 | Brewing | the pour is over: half the time the kettle is usually away from the stove, between 5 and 10 s after it was lifted |
@@ -434,8 +435,10 @@ it works out:
 When it is time to press, the panel inverts and says "Press now" and the
 browser tab's title changes.
 
-With "Sound" switched on (browsers only allow sound after a tap on the page)
-each thing worth hearing has a sound of its own. Each comes in three or four
+Sound is on unless switched off with the "Sound on" button in the Coffee
+panel (the label and its green outline show the state it is in, and the
+choice is kept from one load of the page to the next). Each thing worth
+hearing has a sound of its own. Each comes in three or four
 versions: the Edit dialog plays them, and the one tapped last is the one that
 device uses. The table describes the first of each:
 
@@ -450,9 +453,10 @@ device uses. The table describes the first of each:
 The repeating sounds are queued on the browser's audio clock half a minute
 ahead and topped up on every message from the hub, so they keep time in a
 background tab, where browsers run a page's own timers as seldom as once a
-minute. They still need the page open somewhere with sound allowed: after a
-reload the browser holds sound back until the page is tapped, and the Sound
-button says "Tap for sound" until then.
+minute. They still need the page open somewhere, and browsers only let a page make
+sound once it has been tapped or typed on: after a reload the page tries to
+start sound at once, and if the browser refuses, it starts with the first
+tap anywhere on the page.
 
 An empty kettle is recognised by how fast the reading climbs: with nothing
 to soak up the heat it rose 7 to 11 °C a minute, against 2.4 with water. Once
@@ -494,14 +498,23 @@ What to know about how far to trust it:
   came to read lower); the boil is still found, and the new level is taken
   from it. If the reading climbs past the old level instead, the estimate
   switches to how long this kettle usually takes, and says so.
-- The boil is called when the climb stops. With nothing else to go on that
-  takes most of a minute of flat readings: 30 to 42 s after the first flat
-  reading on the five runs. Once the level is known it is called when the
-  reading is within 2 degC of it and climbing at half its earlier rate or
-  less, which was up to 16 s sooner on four of the runs, and 52 s sooner on
-  the fifth, where the climb rounded off slowly (4 s before the person at
-  the stove said "boiling", against 48 s after). It cannot be exact: the
-  reading is of the kettle's side, not the water.
+- The boil is told three ways, quickest first. Once the level is known, it
+  is called the moment the reading gets there: 0 to 8 s after the boil began
+  on five of the six recorded runs judged by their own level, and 16 s
+  before it on a run that read 0.7 degC higher than the run the level came
+  from. A boil that reads lower than the level is called when the reading
+  is within 2 degC of it and climbing at half its earlier rate or less.
+  With no level that fits (a first boil, or the sensor just moved), it is
+  called when the climb stops, which takes most of a minute of flat
+  readings: 30 to 42 s after the first flat one. The page says "Coming to
+  the boil" while it waits.
+- Calling the boil on the level has a price on the run after the sensor is
+  moved to where the kettle reads higher: the reading passes the old level
+  in mid-climb and "Boiling" is shown and rung wrongly, until the reading
+  is 3 degC past the old level and it is taken back (46 s, on the recorded
+  move). A smaller upward shift is not taken back: the boil is called
+  early, about 25 s for each degree. Either way the level is learned again
+  from where the climb really stops.
 - The time-to-boil estimate needs one earlier boil to learn from, so the first
   boil with a kettle shows elapsed time only. On the recorded run, replayed
   with its own plateau, the estimate was about a minute late at two minutes in

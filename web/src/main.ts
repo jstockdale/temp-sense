@@ -14,7 +14,7 @@ import {
 import { formatTime, gapThreshold, HistoryChart, toChartData, type Marker } from './chart.js';
 import { ModePanel, type Action, type PanelHost } from './mode-panel.js';
 import {
-  alarmCadence, boilCadence, brewChime, choose, chosen, fanfare, keepRinging, pressCadence, setSound, soundOn, soundWaiting, SOUNDS,
+  alarmCadence, boilCadence, brewChime, choose, chosen, fanfare, keepRinging, pressCadence, setSound, soundWanted, SOUNDS,
   stopRinging, type SoundName,
 } from './sound.js';
 import { formatAge, formatBucket, formatClock, formatSpan, formatTemperature, parseSteep, type Unit } from './units.js';
@@ -112,11 +112,10 @@ function shownSensor(): SensorJson | null {
 // ---------------------------------------------------------------- shared
 
 const panelHost: PanelHost = {
-  soundOn,
-  soundWaiting,
+  soundOn: soundWanted,
   act(sensorId: string, action: Action): void {
     if (action === 'sound') {
-      void setSound(!soundOn()).then(render);
+      void setSound(!soundWanted()).then(render);
       return;
     }
     sendCommand(sensorId, action)

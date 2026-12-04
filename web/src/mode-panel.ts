@@ -10,9 +10,8 @@ export type Action = 'pour' | 'pressed' | 'done' | 'reset' | 'sound';
 
 export interface PanelHost {
   act(sensorId: string, action: Action): void;
+  /** Whether sound is switched on (the person's choice, kept between loads). */
   soundOn(): boolean;
-  /** Sound is switched on, but the browser wants a tap on the page before it allows any (after every reload). */
-  soundWaiting(): boolean;
 }
 
 interface Button {
@@ -64,7 +63,20 @@ export function describe(sensor: SensorJson, mode: ModeJson, now: number): Conte
       const dry: Content['note'] = mode.too_fast
         ? { kind: 'warning', text: 'Heating much faster than usual. Is there water in the kettle?' }
         : null;
-      if (mode.boil_eta_ms !== null) {
+      if (mode.coming_to_boil) {
+        // Seconds from the boil, or just into it: no countdown could be right now.
+        content = {
+          ...base,
+          step: 0,
+          headline: 'Coming to the boil',
+          figure: 'any moment',
+          figureLabel: 'now',
+          detail: elapsed,
+          meter: mode.progress,
+          note: dry,
+          buttons: [startTimer, { action: 'reset', label: 'Not heating' }],
+        };
+      } else if (mode.boil_eta_ms !== null) {
         const byTime = mode.eta_basis === 'time';
         const due = mode.boil_eta_ms - now <= 20_000;
         content = {
@@ -257,12 +269,9 @@ export class ModePanel {
     this.note.dataset.kind = content.note?.kind ?? 'info';
     this.noteText.textContent = content.note?.text ?? '';
     if (this.sound) {
+      // The label is the state it is in, not what a tap would do; the green outline says the same.
       const on = this.owner.soundOn();
-      const waiting = !on && this.owner.soundWaiting();
-      // "Sound off" here would be wrong twice over: it is switched on, and it
-      // would stay silent through a boil with nothing to say why.
-      this.sound.textContent = on ? 'Sound on' : waiting ? 'Tap for sound' : 'Sound off';
-      this.sound.dataset.waiting = String(waiting);
+      this.sound.textContent = on ? 'Sound on' : 'Sound off';
       this.sound.setAttribute('aria-pressed', String(on));
     }
   }
@@ -305,7 +314,7 @@ export class ModePanel {
         node.addEventListener('click', () => this.owner.act(this.sensorId, button.action));
         this.actions.append(node);
       }
-      this.sound = element('button', 'button button-quiet');
+      this.sound = element('button', 'button button-quiet mp-sound');
       this.sound.type = 'button';
       this.sound.addEventListener('click', () => this.owner.act(this.sensorId, 'sound'));
       this.actions.append(this.sound);

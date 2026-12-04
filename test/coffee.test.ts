@@ -649,10 +649,17 @@ describe('a run after the sensor was moved', () => {
       }
     }
     expect(estimates).toBeGreaterThan(20); // it did estimate while the old level was still ahead
-    expect(events.map((e) => e.type).slice(0, 4)).toEqual(['heating', 'boil', 'burner_off', 'pour']);
+    // The price of calling the boil the moment the reading reaches the level:
+    // on this run it reaches the old level in mid-climb, so the boil is called
+    // wrongly at 17:57:38 and taken back 46 s later, 3 degC further up. The
+    // real one is then found by the climb stopping.
+    expect(events.map((e) => e.type).slice(0, 6)).toEqual(['heating', 'boil', 'boil_withdrawn', 'boil', 'burner_off', 'pour']);
+    const [wrong, real] = events.filter((e) => e.type === 'boil');
+    expect(wrong!.detail).toMatchObject({ early: true, by: 'level' });
+    expect(timeOf(events, 'boil_withdrawn') - wrong!.time).toBeLessThan(60 * SECOND);
     // The reading levelled off at 18:00:34; the boil was called out loud at about 18:01:00.
-    expect(timeOf(events, 'boil')).toBeGreaterThan(utc('18:00:20'));
-    expect(timeOf(events, 'boil')).toBeLessThan(utc('18:01:00'));
+    expect(real!.time).toBeGreaterThan(utc('18:00:20'));
+    expect(real!.time).toBeLessThan(utc('18:01:00'));
     // A full-length climb to a new level replaces the old one outright.
     const learned = mode.getCalibration();
     expect(learned.plateauC).toBeGreaterThan(57.5);
@@ -1029,5 +1036,133 @@ describe('calling the boil from the level this kettle boils at', () => {
     expect(mode.getCalibration().plateauC).toBeGreaterThan(57.5);
     expect(mode.getCalibration().plateauC).toBeLessThan(58.5);
     expect(mode.getCalibration().runs).toBe(1);
+  });
+});
+
+// An hour later, after the sensor was moved again and its mount changed: the
+// same boil now read 46.5 degC where it had read 50. The page showed "1 min"
+// to go, then "Boiling" with the clock already at 0:38. The person at the
+// stove said afterwards that it had begun to boil about when the hub put it,
+// 01:03:14, which was 34 s before the hub said so.
+const sixth: Sample[] = load('fixtures/kettle-gas-6.csv');
+
+describe('saying the boil is coming before it can be called', () => {
+  const BEGAN = Date.parse('2026-12-04T01:03:14Z');
+
+  /** When "coming to the boil" was first and last shown, and what was shown on the reading before the boil was called. */
+  function watch(mode: CoffeeMode, samples: Sample[]): { from: number; to: number; calledAt: number; before: boolean } {
+    let from = 0;
+    let to = 0;
+    let calledAt = 0;
+    let before = false;
+    for (const sample of samples) {
+      const events = mode.push(sample);
+      if (!calledAt && events.some((e) => e.type === 'boil')) calledAt = sample.time;
+      const coming = mode.view(sample.time).comingToBoil;
+      if (coming && !from) from = sample.time;
+      if (coming) to = sample.time;
+      if (!calledAt) before = coming;
+    }
+    return { from, to, calledAt, before };
+  }
+
+  it('says so from a little before the boil until it is called, when the level is known', () => {
+    const seen = watch(new CoffeeMode(undefined, { plateauC: 46.45, runs: 1 }), sixth);
+    // Within a degree of the level a quarter of a minute before the boil began...
+    expect(seen.from).toBeGreaterThan(BEGAN - 30 * SECOND);
+    expect(seen.from).toBeLessThan(BEGAN);
+    // ... and it stays up until "Boiling" replaces it, which is as the boil begins:
+    // the reading reaches the level, with no wait for the climb to be seen to stop.
+    expect(seen.before).toBe(true);
+    expect(seen.calledAt - seen.to).toBeLessThanOrEqual(2 * SECOND);
+    expect(Math.abs(seen.calledAt - BEGAN)).toBeLessThan(10 * SECOND);
+  });
+
+  it('falls back on the climb slowing when the boil reads lower than the level', () => {
+    // The fifth run with the level the fourth taught (50.54): this boil read
+    // 0.7 degC lower and never got there in time. Said to be boiling at 00:00:30.
+    const mode = new CoffeeMode(undefined, { plateauC: 50.54, runs: 1 });
+    const boil = replay(mode, fifth).find((e) => e.type === 'boil')!;
+    expect(boil.detail).toMatchObject({ early: true, by: 'slowing' });
+    expect(Math.abs(boil.time - Date.parse('2026-12-04T00:00:30Z'))).toBeLessThan(15 * SECOND);
+  });
+
+  it('calls it up to a quarter of a minute early when the boil reads a little higher than the level', () => {
+    // The fourth run with the level the fifth taught (49.81): this boil read 0.7 degC higher.
+    const mode = new CoffeeMode(undefined, { plateauC: 49.81, runs: 1 });
+    const events = replay(mode, fourth);
+    const boil = events.find((e) => e.type === 'boil')!;
+    expect(boil.detail).toMatchObject({ early: true, by: 'level' });
+    const began = utc('22:32:47');
+    expect(began - boil.time).toBeGreaterThan(0);
+    expect(began - boil.time).toBeLessThan(25 * SECOND);
+    // Not taken back: it was the boil, a little early.
+    expect(events.some((e) => e.type === 'boil_withdrawn')).toBe(false);
+  });
+
+  it('says so once the climb slows, in place of a countdown, when the level no longer fits', () => {
+    // As it ran: aimed at 50.25, a level this run never reached.
+    const seen = watch(new CoffeeMode(undefined, { plateauC: 50.25, runs: 2 }), sixth);
+    expect(seen.from).toBeGreaterThan(BEGAN);
+    expect(seen.calledAt - seen.from).toBeGreaterThanOrEqual(8 * SECOND);
+    expect(seen.before).toBe(true);
+  });
+
+  it('says so on a first boil too, with no level at all', () => {
+    const seen = watch(new CoffeeMode(), recording);
+    expect(seen.from).toBeGreaterThan(0);
+    expect(seen.calledAt - seen.from).toBeGreaterThanOrEqual(5 * SECOND);
+    expect(seen.before).toBe(true);
+  });
+
+  it('is not shown anywhere else in the climb', () => {
+    for (const [run, level] of [[fourth, 50.54], [fifth, 50.54], [sixth, 46.45]] as const) {
+      const mode = new CoffeeMode(undefined, { plateauC: level, runs: 1 });
+      let lit = 0;
+      let boiled = 0;
+      const shown: number[] = [];
+      for (const sample of run) {
+        for (const event of mode.push(sample)) {
+          if (event.type === 'heating' && !lit) lit = event.time;
+          if (event.type === 'boil' && !boiled) boiled = sample.time;
+        }
+        if (mode.view(sample.time).comingToBoil) shown.push(sample.time);
+      }
+      // Only in the last minute and a quarter before the boil is called.
+      for (const time of shown) expect(boiled - time).toBeLessThan(75 * SECOND);
+    }
+  });
+
+  it('goes again when the climb picks up after slowing', () => {
+    // A reading every 2 s: 25 degC, lit at 60 s, 2.4 degC a minute to 49;
+    // then 40 s at 1 degC a minute (slow, but not stopped); then on to 58 at
+    // the old rate. No level known.
+    const T0 = utc('09:00:00');
+    const slowAt = 60 + ((49 - 27) / 2.4) * 60;
+    const curve = (t: number): number => {
+      if (t < 60) return 25;
+      if (t < slowAt) return 27 + ((t - 60) / 60) * 2.4;
+      if (t < slowAt + 40) return 49 + (t - slowAt) / 60;
+      return Math.min(58, 49 + 40 / 60 + ((t - slowAt - 40) / 60) * 2.4);
+    };
+    const mode = new CoffeeMode();
+    const during: boolean[] = [];
+    const after: boolean[] = [];
+    let boilAt = 0;
+    const stopsAt = slowAt + 40 + ((58 - 49 - 40 / 60) / 2.4) * 60;
+    for (let t = 0; t <= stopsAt + 120; t += 2) {
+      const time = T0 + t * SECOND;
+      const boil = mode.push({ time, value: Math.round(curve(t) * 100) / 100 }).find((e) => e.type === 'boil');
+      if (boil && !boilAt) boilAt = boil.time;
+      const coming = mode.view(time).comingToBoil;
+      if (t >= slowAt + 20 && t <= slowAt + 45) during.push(coming);
+      if (t >= slowAt + 40 + 60 && t <= stopsAt - 30) after.push(coming);
+    }
+    expect(during).toContain(true);
+    expect(after.length).toBeGreaterThan(20);
+    expect(after).not.toContain(true);
+    // The slow stretch was not taken for the boil; that is where the climb to 58 stops.
+    expect((boilAt - T0) / SECOND).toBeGreaterThan(stopsAt - 15);
+    expect((boilAt - T0) / SECOND).toBeLessThan(stopsAt + 30);
   });
 });

@@ -42,6 +42,8 @@ export interface ModeJson {
   eta_basis: 'level' | 'time' | null;
   /** True once the reading has climbed far faster than with water in the kettle. */
   too_fast: boolean;
+  /** While heating: the boil looks to be seconds away or just begun, but cannot be called yet. */
+  coming_to_boil: boolean;
   /** While heating: false until the hub is sure it is the burner. */
   confirmed: boolean;
   kettle_away: boolean;

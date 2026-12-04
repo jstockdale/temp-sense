@@ -109,6 +109,12 @@ export interface CoffeeView {
    * with water in the kettle. An empty kettle does that.
    */
   tooFast: boolean;
+  /**
+   * While heating: true when the boil looks to be seconds away or just
+   * begun, though it cannot be called yet: the reading is within a degree of
+   * where this kettle boils, or its climb has slowed to half.
+   */
+  comingToBoil: boolean;
   /** How far the reading has climbed towards the boil, 0 to 1, while heating. */
   progress: number | null;
   /**
@@ -215,8 +221,21 @@ const K = {
    */
   etaOverdueMs: 90 * SECOND,
   /**
-   * With the boil level known, the boil is called without waiting for the
-   * full stall: the reading is no more than `nearLevel` below that level and
+   * With the boil level known, the boil is called the moment the reading
+   * gets there: the middle one of the last three readings is within
+   * `reachBand` of the level. (Recorded, against when the boil began: 0 to
+   * 8 s after it on five runs judged by their own level; 16 s before it on a
+   * run that read 0.7 degC higher than the one the level came from.) This
+   * is the only thing that can say "boiling" as it happens: the climb takes
+   * 20 to 40 s to show that it has stopped. Its price is the run after the
+   * sensor is moved to where the kettle reads higher: the reading passes
+   * the old level in mid-climb and the boil is called wrongly, until it is
+   * taken back `plateauTolerance` further up (43 s, on the recorded move).
+   */
+  reachBand: 0.3,
+  /**
+   * The fallback, for a boil that reads lower than the level: the reading
+   * is no more than `nearLevel` below the level and
    * the slope of the last `slowWindowMs` is at most `slowFraction` of the
    * climb's, on two readings running. (Recorded: in five climbs the slope
    * over 30 s never fell to half the climb's before the boil; over 20 s it
@@ -228,6 +247,15 @@ const K = {
   nearLevel: 2,
   slowWindowMs: 30 * SECOND,
   slowFraction: 0.5,
+  /**
+   * "Coming to the boil" is shown, short of calling it, when the middle one
+   * of the last three readings is within `comingBand` of the known level, or
+   * when the climb has slowed as above with no level that fits. (Recorded,
+   * against when the boil began: with the level learned from the run before,
+   * 32 s early to 2 s late; with no fitting level, 10 to 20 s before the
+   * boil is called.) It goes again if the reading climbs on by this much.
+   */
+  comingBand: 1,
   /**
    * An empty kettle: from `dryAfterMs` on, the climb over the last
    * `dryWindowMs` is `dryFactor` times the usual climb or more, on two
@@ -307,6 +335,11 @@ export class CoffeeMode {
   private levelPassed = false;
   /** Heating: readings in a row that were near the boil level with the climb slowing. */
   private nearRun = 0;
+  /** Heating: readings in a row on which the climb had slowed, wherever the level is. */
+  private slowRun = 0;
+  /** Heating: what the reading stood at when its climb was first seen to slow, until it climbs on. */
+  private slowedAt: number | null = null;
+  private comingToBoil = false;
   /**
    * Boiling: what the reading stood at when the climb was seen to have
    * stopped. This is what is learned as the boil level. Null until then,
@@ -477,6 +510,7 @@ export class CoffeeMode {
       boilEta: this.state === 'heating' && this.boilEta !== null ? Math.max(this.boilEta, now) : null,
       etaBasis: this.state === 'heating' && this.boilEta !== null ? this.etaBasis : null,
       tooFast: this.state === 'heating' && this.tooFast,
+      comingToBoil: this.state === 'heating' && this.comingToBoil,
       progress,
       levelPassed,
       confirmed: this.state !== 'heating' || this.heatingConfirmed,
@@ -520,6 +554,7 @@ export class CoffeeMode {
       this.levelPassed = false;
       this.tooFast = false;
       this.fastRun = 0;
+      this.comingToBoil = false;
     }
   }
 
@@ -618,6 +653,9 @@ export class CoffeeMode {
     this.tooFast = false;
     this.fastRun = 0;
     this.nearRun = 0;
+    this.slowRun = 0;
+    this.slowedAt = null;
+    this.comingToBoil = false;
     this.boilLevel = null;
     this.boilClimb = null;
     this.cycle.heatingAt = this.late ? this.late.wokeAt : start;
@@ -758,23 +796,47 @@ export class CoffeeMode {
       }
     }
 
+    this.comingToBoil = false;
     if (!this.heatingConfirmed || elapsed < K.boilMinMs || rise < K.boilMinRise || !climb) return;
 
-    // Close to where this kettle boils, and the climb is letting up: boiling.
-    // The stall looked for below needs most of a minute of flat readings to
-    // be sure with nothing else to go on; knowing the level, half the slope
-    // is enough. (Not while the reading is falling: that is the burner going
-    // off, which the stall rule below sorts out.)
+    // Three ways to tell the boil, quickest first. The reading has reached
+    // the level this kettle boils at (a little further down). Or it is close
+    // to that level and the climb is letting up, for a boil that reads lower
+    // today: knowing the level, half the slope is enough. Or, with no level
+    // that fits, the climb has all but stopped, which takes most of a minute
+    // of flat readings to be sure of (the stall, below). (Never while the
+    // reading is falling: that is the burner going off, which the stall rule
+    // sorts out.)
     const slow = this.slopePerMinute(K.slowWindowMs, sample.time);
     const near = plateau !== null && sample.value >= plateau - K.nearLevel && sample.value <= plateau + K.plateauTolerance;
     const slowed = slow !== null && slow <= K.slowFraction * climb.slope * MINUTE && slow >= -K.stallFloor;
     this.nearRun = near && slowed ? this.nearRun + 1 : 0;
-    if (this.nearRun >= 2) {
+
+    // Short of calling it: is the boil seconds away, or just begun? The page
+    // says so in place of a countdown that can no longer be right. Either
+    // the reading is all but at the level (the middle one of three, so that
+    // one high reading does not count), or the climb has slowed, which is
+    // all there is to go by when the level does not fit this run.
+    this.slowRun = slowed ? this.slowRun + 1 : 0;
+    if (this.slowRun >= 2 && this.slowedAt === null) this.slowedAt = sample.value;
+    if (this.slowedAt !== null && sample.value > this.slowedAt + K.comingBand) this.slowedAt = null;
+    const lastThree = this.samples.slice(-3).map((s) => s.value);
+    const atLevel =
+      plateau !== null && lastThree.length === 3 && median(lastThree) >= plateau - K.comingBand && sample.value <= plateau + K.plateauTolerance;
+    this.comingToBoil = atLevel || this.slowedAt !== null;
+
+    // The reading is where this kettle boils: boiling, now.
+    const reached = plateau !== null && lastThree.length === 3 && median(lastThree) >= plateau - K.reachBand && sample.value <= plateau + K.plateauTolerance;
+
+    if (reached || this.nearRun >= 2) {
       this.cycle.boilAt = sample.time;
       this.plateau = this.samples.slice(-2).map((s) => s.value);
       this.boilLevel = null;
       this.boilClimb = climb.slope * MINUTE;
-      events.push({ time: sample.time, type: 'boil', manual: false, detail: { plateau_c: round(sample.value), early: true } });
+      events.push({
+        time: sample.time, type: 'boil', manual: false,
+        detail: { plateau_c: round(sample.value), early: true, by: reached ? 'level' : 'slowing' },
+      });
       this.enter('boiling', sample.time);
       return;
     }
@@ -860,6 +922,7 @@ export class CoffeeMode {
         this.boilLevel = null;
         this.boilClimb = null;
         this.nearRun = 0;
+        this.comingToBoil = false;
         events.push({ time: sample.time, type: 'boil_withdrawn', manual: false, detail: { at_c: round(sample.value) } });
         this.enter('heating', this.cycle.heatingAt ?? sample.time);
         return;
