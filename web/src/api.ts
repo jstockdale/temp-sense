@@ -19,6 +19,8 @@ export interface CycleJson {
   boil_at_ms: number | null;
   burner_off_at_ms: number | null;
   pour_at_ms: number | null;
+  /** When the brew timer started: the end of the pour, or a tap on "Start brew timer". */
+  brew_at_ms: number | null;
   pour_manual: boolean;
   press_at_ms: number | null;
   /** When "Pressed" was tapped. */
@@ -26,7 +28,7 @@ export interface CycleJson {
   ended_at_ms: number | null;
 }
 
-export type ModeState = 'idle' | 'heating' | 'boiling' | 'resting' | 'steeping' | 'press';
+export type ModeState = 'idle' | 'heating' | 'boiling' | 'resting' | 'pouring' | 'steeping' | 'press';
 
 export interface ModeJson {
   id: string;
@@ -36,6 +38,10 @@ export interface ModeJson {
   progress: number | null;
   /** True once the reading is well past this kettle's usual boil level and still climbing. */
   level_passed: boolean;
+  /** What the estimate goes by: the level the kettle boiled at last time, or how long it usually takes. */
+  eta_basis: 'level' | 'time' | null;
+  /** True once the reading has climbed far faster than with water in the kettle. */
+  too_fast: boolean;
   /** While heating: false until the hub is sure it is the burner. */
   confirmed: boolean;
   kettle_away: boolean;

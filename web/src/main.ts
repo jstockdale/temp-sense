@@ -13,7 +13,7 @@ import {
 } from './api.js';
 import { formatTime, gapThreshold, HistoryChart, toChartData, type Marker } from './chart.js';
 import { ModePanel, type Action, type PanelHost } from './mode-panel.js';
-import { chime, setSound, soundOn, boilChime, pressCadence } from './sound.js';
+import { alarm, boilCadence, boilChime, brewChime, chime, choose, chosen, fanfare, pressCadence, setSound, soundOn, SOUNDS, type SoundName } from './sound.js';
 import { formatAge, formatBucket, formatClock, formatSpan, formatTemperature, parseSteep, type Unit } from './units.js';
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -79,6 +79,9 @@ const state = {
   lastState: new Map<string, string>(),
   lastChime: 0,
   lastBoilChime: 0,
+  /** When this page first saw each sensor's kettle boiling (the boil sound counts from here). */
+  boilSeen: new Map<string, number>(),
+  lastAlarm: 0,
 };
 
 const hubNow = (): number => Date.now() + state.clockOffset;
@@ -144,9 +147,24 @@ function setStatus(node: HTMLElement, text: HTMLElement, sensor: SensorJson | nu
   text.textContent = status.text;
 }
 
-function ageOf(sensor: SensorJson): string {
+/** Seconds since a sensor's newest reading, or null before there is one. */
+function secondsSince(sensor: SensorJson): number | null {
   const at = state.readingAt.get(sensor.id);
-  return at === undefined ? '–' : formatAge((performance.now() - at) / 1000);
+  return at === undefined ? null : (performance.now() - at) / 1000;
+}
+
+/**
+ * How old a reading may be and still count as "just now": one more second
+ * than the time between readings (3 s for a sensor reading every 2 s), so a
+ * sensor that is reporting on time says "just now" without a break.
+ */
+function freshFor(sensor: SensorJson): number {
+  return (sensor.period_ms ?? 2000) / 1000 + 1;
+}
+
+function ageOf(sensor: SensorJson): string {
+  const seconds = secondsSince(sensor);
+  return seconds === null ? '–' : formatAge(seconds, freshFor(sensor));
 }
 
 function noteSensor(sensor: SensorJson): void {
@@ -154,18 +172,24 @@ function noteSensor(sensor: SensorJson): void {
   state.clockOffset = sensor.now_ms - Date.now();
   if (sensor.age_s !== null) state.readingAt.set(sensor.id, performance.now() - sensor.age_s * 1000);
 
-  // "Press now" has just arrived: say so out loud.
+  // A step that is worth hearing has just happened (sound.ts lists the sounds).
   const now = sensor.mode?.state ?? '';
   const before = state.lastState.get(sensor.id);
   state.lastState.set(sensor.id, now);
-  if (now === 'press' && before !== undefined && before !== 'press') ring();
+  if (now === 'press' && before !== undefined && before !== 'press') {
+    // Time to press: the fanfare once, then the repeating chime takes over (tick).
+    state.lastChime = Date.now();
+    fanfare();
+  } else if (now === 'steeping' && before === 'pouring') {
+    brewChime();
+  }
   // A step in the cycle just happened: fetch its marker for the chart.
   if (before !== undefined && before !== now && sensor.id === shownSensor()?.id) void loadHistory();
 }
 
-function ring(times = 1): void {
+function ring(times = 1, loudness?: number): void {
   state.lastChime = Date.now();
-  chime(times);
+  chime(times, loudness);
 }
 
 function make<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] {
@@ -311,7 +335,11 @@ function renderAge(sensor: SensorJson | null): void {
     if (recent('serial')) parts.push('USB');
     if (recent('sim')) parts.push('Simulated');
   }
-  $('link-note').textContent = parts.length > 0 ? `Via ${parts.join(' and ')}` : ' ';
+  // While the headline says "just now", the exact age goes here, in small print.
+  const seconds = sensor ? secondsSince(sensor) : null;
+  const exact = seconds !== null && seconds < freshFor(sensor!) ? `${Math.round(seconds)} s ago` : null;
+  const via = parts.length > 0 ? `${exact ? 'via' : 'Via'} ${parts.join(' and ')}` : null;
+  $('link-note').textContent = [exact, via].filter((part) => part !== null).join(' · ') || ' ';
 }
 
 /** The stretch the chart should show: a range ending now, or fixed ends once scrolled back. */
@@ -384,9 +412,16 @@ function renderHistory(): void {
   const empty = history.time_ms.length === 0;
   $('chart-empty').hidden = !empty;
 
-  const markers: Marker[] = state.events
-    .filter((event) => event.type in MARKER_LABELS)
-    .map((event) => ({ time: event.time_ms, label: MARKER_LABELS[event.type]! }));
+  const markers: Marker[] = [];
+  for (const event of state.events) {
+    if (event.type === 'boil_withdrawn') {
+      // The boil before this was called too soon and taken back: no marker for it.
+      const taken = markers.map((marker) => marker.label).lastIndexOf(MARKER_LABELS.boil!);
+      if (taken >= 0) markers.splice(taken, 1);
+    } else if (event.type in MARKER_LABELS) {
+      markers.push({ time: event.time_ms, label: MARKER_LABELS[event.type]! });
+    }
+  }
   chart.set(toChartData(history, state.unit, gapThreshold(history, sensor.period_ms)), state.unit, markers);
   // Readings asked for a moment ago, drawn under a chart that has been pulled
   // further since. Once no drag is going on, the axis is free to fit again.
@@ -465,13 +500,15 @@ function renderCycles(sensor: SensorJson): void {
     const started = typeof d.heating_at === 'number' ? d.heating_at : typeof d.pour_at === 'number' ? d.pour_at : event.time_ms;
     // The real press time where "Pressed" was tapped, otherwise when the timer said to press.
     const pressed = typeof d.pressed_at === 'number' ? d.pressed_at : d.press_at;
+    // The brew is timed from when the water was in; older cycles only have when the kettle was lifted.
+    const brewed = typeof d.brew_at === 'number' ? d.brew_at : d.pour_at;
     const cells = [
       // "about": the sensor came on after the burner was lit, and the time was worked out from the climb.
       (d.heating_estimated === true ? 'about ' : '') + formatTime(started, 86_400_001),
       span(d.heating_at, d.boil_at),
       span(d.boil_at, d.burner_off_at),
       span(d.burner_off_at, d.pour_at),
-      span(d.pour_at, pressed) + (typeof d.pressed_at === 'number' ? '' : typeof d.press_at === 'number' ? ' (timer)' : ''),
+      span(brewed, pressed) + (typeof d.pressed_at === 'number' ? '' : typeof d.press_at === 'number' ? ' (timer)' : ''),
       span(d.heating_at, pressed),
     ];
     const row = document.createElement('tr');
@@ -579,7 +616,7 @@ function render(): void {
   const mode = sensor?.mode;
   if (sensor && mode?.state === 'press') {
     document.title = `PRESS NOW · ${sensor.name}`;
-  } else if (sensor && mode?.state === 'steeping' && mode.cycle.press_at_ms !== null) {
+  } else if (sensor && (mode?.state === 'steeping' || mode?.state === 'pouring') && mode.cycle.press_at_ms !== null) {
     document.title = `${formatClock((mode.cycle.press_at_ms - hubNow()) / 1000)} to press · ${sensor.name}`;
   } else if (sensor?.latest) {
     document.title = `${formatTemperature(sensor.latest.object_c, state.unit)} · ${sensor.name}`;
@@ -591,21 +628,42 @@ function render(): void {
 /** Once a second: countdowns, ages, and a repeated chime while a press is waiting. */
 function tick(): void {
   render();
-  // The longest-waiting press sets the pace: gently at first, then harder to ignore.
+  // What needs saying out loud, most urgent first: an empty kettle on a lit
+  // burner, a press that is waiting (the longest-waiting one sets the pace),
+  // a kettle left boiling.
   let waited = -1;
   let boiling = -1;
+  let dry = false;
   for (const sensor of state.sensors.values()) {
     const mode = sensor.mode;
+    if (mode?.state === 'heating' && mode.too_fast) dry = true;
     if (mode?.state === 'press' && mode.cycle.press_at_ms !== null) waited = Math.max(waited, hubNow() - mode.cycle.press_at_ms);
-    if (mode?.state === 'boiling' && mode.cycle.boil_at_ms !== null) boiling = Math.max(boiling, hubNow() - mode.cycle.boil_at_ms);
+    // The boil sound counts from when this page saw the boil, not from when
+    // the boil began: the hub puts that some way back once it is sure, and
+    // the first, gentler minute of ringing should not be half over already.
+    if (mode?.state === 'boiling') {
+      if (!state.boilSeen.has(sensor.id)) state.boilSeen.set(sensor.id, Date.now());
+      boiling = Math.max(boiling, Date.now() - state.boilSeen.get(sensor.id)!);
+    } else {
+      state.boilSeen.delete(sensor.id);
+    }
   }
   const cadence = pressCadence(waited);
-  if (cadence) {
-    if (Date.now() - state.lastChime >= cadence.everyMs) ring(cadence.times);
-  } else if (boiling >= 0 && boiling < 4 * 60_000 && Date.now() - state.lastBoilChime >= 30_000) {
-    // A kettle left boiling: say so when it is noticed, then every half minute for a few minutes.
+  const boilRing = boilCadence(boiling);
+  // This runs about once a second, never exactly: "due" allows for that, so
+  // a sound meant for every 4 s does not come after 4 s one time and 5 the next.
+  const due = (last: number, everyMs: number): boolean => Date.now() - last >= everyMs - 400;
+  if (dry) {
+    if (due(state.lastAlarm, 5_000)) {
+      state.lastAlarm = Date.now();
+      alarm();
+    }
+  } else if (cadence) {
+    if (due(state.lastChime, cadence.everyMs)) ring(cadence.times, cadence.loudness);
+  } else if (boilRing && due(state.lastBoilChime, boilRing.everyMs)) {
+    // A boiling kettle: ring at once, and keep ringing until someone sees to it.
     state.lastBoilChime = Date.now();
-    boilChime();
+    boilChime(boilRing.times, boilRing.loudness);
   }
 }
 
@@ -655,6 +713,31 @@ $('ranges').addEventListener('click', (event) => {
   render();
   void loadHistory();
 });
+
+// The Edit dialog's sounds: a row for each, with its versions. Tapping one
+// plays it and makes it the one in use on this device.
+{
+  const host = $('sound-choices');
+  for (const name of Object.keys(SOUNDS) as SoundName[]) {
+    const row = make('div', 'sound-row');
+    row.append(make('span', 'sound-name', SOUNDS[name].label));
+    const group = make('div', 'segmented');
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', SOUNDS[name].label);
+    for (const version of SOUNDS[name].versions) {
+      const button = make('button', '', version.label);
+      button.type = 'button';
+      button.setAttribute('aria-pressed', String(chosen(name) === version.id));
+      button.addEventListener('click', () => {
+        void choose(name, version.id);
+        for (const other of group.querySelectorAll('button')) other.setAttribute('aria-pressed', String(other === button));
+      });
+      group.append(button);
+    }
+    row.append(group);
+    host.append(row);
+  }
+}
 
 // Moving through time: the two buttons step half a chart; dragging the chart
 // sideways with one finger or the mouse, or a sideways scroll on a trackpad,

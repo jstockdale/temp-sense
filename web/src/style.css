@@ -193,6 +193,8 @@ a:focus-visible {
   color: var(--muted);
   font-size: 13px;
   margin-top: 4px;
+  /* The age counts in seconds here: digits of one width keep the rest of the line still. */
+  font-variant-numeric: tabular-nums;
 }
 
 /* A short stroke in the series colour sits beside the text; the text itself
@@ -934,4 +936,17 @@ dialog form {
 }
 .yzoom[data-zoomed='true'] #y-fit {
   box-shadow: inset 0 0 0 2px var(--warning);
+}
+
+/* The Edit dialog's sounds: a name, then its versions to try and choose from. */
+.sound-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-top: 8px;
+}
+.sound-name {
+  font-size: 14px;
 }

@@ -1,9 +1,38 @@
-// A short chime for "press now". Browsers only let a page make sound after
-// the person has tapped something on it, so sound is off until they turn it
-// on, and after a reload it comes back with their next tap.
+// The page's sounds. Each thing worth hearing has its own sound, so they can
+// be told apart from across the kitchen without looking, and each comes in a
+// few versions to choose from (the Edit dialog plays them):
+//
+//   boil      the kettle is boiling (repeats until it is seen to, louder after a minute)
+//   brew      the pour was seen and the brew timer is running
+//   press     time to press (played once)
+//   waiting   still waiting to be pressed (repeats, more often and louder with time)
+//   alarm     something is wrong: an empty kettle
+//
+// Browsers only let a page make sound after the person has tapped something
+// on it, so sound is off until they turn it on, and after a reload it comes
+// back with their next tap.
 
 const KEY = 'temp-sense.sound';
 let context: AudioContext | null = null;
+let output: AudioNode | null = null;
+
+/**
+ * Where every sound goes: through a limiter, so that loud notes sounding
+ * together are held just under full volume instead of crackling.
+ */
+function out(): AudioNode {
+  if (!output) {
+    const limiter = context!.createDynamicsCompressor();
+    limiter.threshold.value = -6;
+    limiter.knee.value = 6;
+    limiter.ratio.value = 12;
+    limiter.attack.value = 0.002;
+    limiter.release.value = 0.15;
+    limiter.connect(context!.destination);
+    output = limiter;
+  }
+  return output;
+}
 
 function wanted(): boolean {
   try {
@@ -13,22 +42,200 @@ function wanted(): boolean {
   }
 }
 
-function beep(at: number, frequency: number, length: number): void {
+/** The overtones of a struck bell or bar, as [multiple of the note, share of its loudness]. */
+const BELL: [number, number][] = [[1, 1], [2, 0.4], [3, 0.15], [4.2, 0.06]];
+/** A plain, hard tone for alarms. */
+const HARSH: [number, number][] = [[1, 1], [3, 0.5], [5, 0.25]];
+/** A soft, round tone. */
+const SOFT: [number, number][] = [[1, 1], [2, 0.12]];
+
+/** One note: struck at `at`, ringing down over `length` seconds. */
+function note(at: number, frequency: number, length: number, loudness = 0.3, overtones = BELL): void {
+  if (!context) return;
+  for (const [multiple, share] of overtones) {
+    const oscillator = context.createOscillator();
+    const gain = context.createGain();
+    oscillator.frequency.value = frequency * multiple;
+    gain.gain.setValueAtTime(0.0001, at);
+    gain.gain.exponentialRampToValueAtTime(loudness * share, at + 0.012);
+    // Higher overtones die away sooner, as they do on a real bell.
+    gain.gain.exponentialRampToValueAtTime(0.0001, at + length / Math.sqrt(multiple));
+    oscillator.connect(gain).connect(out());
+    oscillator.start(at);
+    oscillator.stop(at + length + 0.05);
+  }
+}
+
+/** A tone that slides from one pitch to another over `length` seconds. */
+function slide(at: number, from: number, to: number, length: number, loudness = 0.3, wave: OscillatorType = 'sine'): void {
   if (!context) return;
   const oscillator = context.createOscillator();
   const gain = context.createGain();
-  oscillator.frequency.value = frequency;
-  gain.gain.setValueAtTime(0, at);
-  gain.gain.linearRampToValueAtTime(0.3, at + 0.02);
-  gain.gain.linearRampToValueAtTime(0, at + length);
-  oscillator.connect(gain).connect(context.destination);
+  oscillator.type = wave;
+  oscillator.frequency.setValueAtTime(from, at);
+  oscillator.frequency.exponentialRampToValueAtTime(to, at + length);
+  // Pointed waves sound louder than a sine at the same level.
+  const peak = wave === 'sine' ? loudness : loudness * 0.45;
+  gain.gain.setValueAtTime(0.0001, at);
+  gain.gain.exponentialRampToValueAtTime(peak, at + 0.02);
+  gain.gain.setValueAtTime(peak, at + length * 0.8);
+  gain.gain.exponentialRampToValueAtTime(0.0001, at + length);
+  oscillator.connect(gain).connect(out());
   oscillator.start(at);
-  oscillator.stop(at + length + 0.02);
+  oscillator.stop(at + length + 0.05);
 }
 
-/** True when a chime would actually be heard. */
+// The notes the sounds are made of.
+const [C4, G4, C5, E5, G5, C6, E6, G6] = [261.63, 392, 523.25, 659.25, 783.99, 1046.5, 1318.5, 1567.98];
+
+export type SoundName = 'boil' | 'brew' | 'press' | 'waiting' | 'alarm';
+
+interface Version {
+  id: string;
+  /** What the Edit dialog calls it. */
+  label: string;
+  /** Plays it starting at `at`, and returns how long it lasts in seconds. */
+  play(at: number, loudness: number): number;
+}
+
+/** Every sound, with the versions it comes in. The first of each is the one used until another is chosen. */
+export const SOUNDS: Record<SoundName, { label: string; versions: Version[] }> = {
+  boil: {
+    label: 'Kettle boiling',
+    versions: [
+      {
+        // Two bell strokes, each a note with the one a fourth above it, over a soft low note for warmth.
+        id: 'doorbell', label: 'Doorbell',
+        play: (at, l) => {
+          for (const d of [0, 0.38]) {
+            note(at + d, G5, 0.9, l);
+            note(at + d, C6, 0.9, l * 0.6);
+            note(at + d, C5, 0.7, l * 0.5, SOFT);
+          }
+          return 1.2;
+        },
+      },
+      {
+        // Two bells struck in turn, quickly, as a telephone's are, then both left to ring.
+        id: 'ring', label: 'Ring',
+        play: (at, l) => {
+          for (let i = 0; i < 10; i++) note(at + i * 0.06, i % 2 ? E6 : C6, 0.12, l * 0.8);
+          note(at + 0.6, C6, 0.7, l * 0.8);
+          note(at + 0.6, E6, 0.7, l * 0.8);
+          return 1.2;
+        },
+      },
+      { id: 'whistle', label: 'Whistle', play: (at, l) => (slide(at, 900, 1900, 0.5, l * 0.8), slide(at + 0.5, 1900, 1850, 0.5, l * 0.8), 1.0) },
+      { id: 'triplet', label: 'Three taps', play: (at, l) => ([0, 0.16, 0.32].forEach((d) => note(at + d, C6, 0.25, l)), 0.6) },
+    ],
+  },
+  brew: {
+    label: 'Brew timer started',
+    versions: [
+      { id: 'taps', label: 'Soft taps', play: (at, l) => (note(at, C4, 0.18, l * 0.75, SOFT), note(at + 0.2, C4, 0.3, l * 0.75, SOFT), 0.5) },
+      { id: 'drop', label: 'Drop', play: (at, l) => (slide(at, 1100, 420, 0.14, l * 0.9), 0.2) },
+      { id: 'step', label: 'Step up', play: (at, l) => (note(at, C5, 0.25, l * 0.7, SOFT), note(at + 0.15, G5, 0.4, l * 0.7, SOFT), 0.55) },
+    ],
+  },
+  press: {
+    label: 'Time to press',
+    versions: [
+      {
+        id: 'fanfare', label: 'Fanfare',
+        play: (at, l) => {
+          [[0, C5, 0.35], [0.14, E5, 0.35], [0.28, G5, 0.35], [0.42, C6, 0.25], [0.62, G5, 0.25]].forEach(([d, f, n]) => note(at + d!, f!, n!, l));
+          note(at + 0.76, C6, 1.4, l * 1.2);
+          return 2.2;
+        },
+      },
+      {
+        id: 'tada', label: 'Ta-da',
+        play: (at, l) => {
+          [C5, E5, G5].forEach((f) => note(at, f, 0.22, l * 0.7));
+          [C6, E6, G6].forEach((f) => note(at + 0.24, f, 1.5, l * 0.7));
+          return 1.8;
+        },
+      },
+      {
+        id: 'tune', label: 'Little tune',
+        play: (at, l) => {
+          [[0, G5], [0.16, C6], [0.32, E6], [0.56, C6], [0.72, E6]].forEach(([d, f]) => note(at + d!, f!, 0.3, l));
+          note(at + 0.9, G6, 1.3, l * 1.1);
+          return 2.2;
+        },
+      },
+    ],
+  },
+  waiting: {
+    label: 'Still waiting to be pressed',
+    versions: [
+      { id: 'rising', label: 'Three rising', play: (at, l) => (note(at, E5, 0.3, l), note(at + 0.16, G5, 0.3, l), note(at + 0.32, C6, 0.5, l), 0.75) },
+      { id: 'dingdong', label: 'Ding-dong', play: (at, l) => (note(at, C6, 0.45, l), note(at + 0.28, G5, 0.7, l), 0.85) },
+      { id: 'knock', label: 'Knock knock', play: (at, l) => ([0, 0.13, 0.26].forEach((d) => note(at + d, C6, 0.14, l * 1.1)), 0.6) },
+    ],
+  },
+  alarm: {
+    label: 'Empty kettle',
+    versions: [
+      {
+        id: 'twotone', label: 'Two-tone',
+        play: (at, l) => {
+          for (let i = 0; i < 3; i++) {
+            note(at + i * 0.36, 440, 0.16, l * 0.65, HARSH);
+            note(at + i * 0.36 + 0.18, 587.33, 0.16, l * 0.65, HARSH);
+          }
+          return 1.1;
+        },
+      },
+      { id: 'siren', label: 'Siren', play: (at, l) => ([0, 0.4, 0.8].forEach((d) => slide(at + d, 520, 1040, 0.36, l, 'sawtooth')), 1.2) },
+      { id: 'beeps', label: 'Rapid beeps', play: (at, l) => ([0, 0.14, 0.28, 0.42, 0.56].forEach((d) => note(at + d, 880, 0.09, l * 0.7, HARSH)), 0.7) },
+    ],
+  },
+};
+
+const choiceKey = (name: SoundName): string => `${KEY}.${name}`;
+
+/** The id of the version in use for a sound. */
+export function chosen(name: SoundName): string {
+  let stored: string | null = null;
+  try {
+    stored = localStorage.getItem(choiceKey(name));
+  } catch {
+    // Private browsing: the first version.
+  }
+  const versions = SOUNDS[name].versions;
+  return versions.some((v) => v.id === stored) ? stored! : versions[0]!.id;
+}
+
+function versionOf(name: SoundName, id = chosen(name)): Version {
+  return SOUNDS[name].versions.find((v) => v.id === id) ?? SOUNDS[name].versions[0]!;
+}
+
+/** True when a sound would actually be heard. */
 export function soundOn(): boolean {
   return wanted() && context?.state === 'running';
+}
+
+/** Plays a sound in its chosen version, `times` times over. Silent if sound is off. */
+function play(name: SoundName, times = 1, loudness = 0.3): void {
+  if (!soundOn() || !context) return;
+  let at = context.currentTime;
+  for (let i = 0; i < times; i++) at += versionOf(name).play(at, loudness);
+}
+
+/**
+ * Plays one version of a sound because the person tapped it in the Edit
+ * dialog, whether or not sound is switched on, and makes it the one in use.
+ */
+export async function choose(name: SoundName, id: string): Promise<void> {
+  try {
+    localStorage.setItem(choiceKey(name), id);
+  } catch {
+    // Private browsing: the choice lasts until the page is closed.
+  }
+  context ??= new AudioContext();
+  await context.resume();
+  versionOf(name, id).play(context.currentTime, 0.3);
 }
 
 /** Call from a click. Returns whether sound is now on. */
@@ -41,40 +248,48 @@ export async function setSound(on: boolean): Promise<boolean> {
   if (!on) return false;
   context ??= new AudioContext();
   await context.resume();
-  beep(context.currentTime, 660, 0.12); // so the person hears that it works
+  note(context.currentTime, 660, 0.25); // so the person hears that it works
   return context.state === 'running';
 }
 
-/** Three rising notes, `times` times over. Silent if sound is off. */
-export function chime(times = 1): void {
-  if (!soundOn() || !context) return;
-  for (let i = 0; i < times; i++) {
-    const at = context.currentTime + i * 1.1;
-    beep(at, 660, 0.18);
-    beep(at + 0.25, 880, 0.18);
-    beep(at + 0.5, 1100, 0.3);
-  }
-}
+/** Still waiting to be pressed. */
+export const chime = (times = 1, loudness = 0.3): void => play('waiting', times, loudness);
+/** Time to press. */
+export const fanfare = (): void => play('press');
+/** The kettle is boiling. */
+export const boilChime = (times = 1, loudness = 0.4): void => play('boil', times, loudness);
+/** The pour was seen and the brew timer has started. */
+export const brewChime = (): void => play('brew');
+/** Something is wrong. */
+export const alarm = (): void => play('alarm');
 
-/** Two level notes: the kettle is boiling. Silent if sound is off. */
-export function boilChime(): void {
-  if (!soundOn() || !context) return;
-  const now = context.currentTime;
-  beep(now, 880, 0.22);
-  beep(now + 0.32, 880, 0.3);
+/**
+ * How the press chime repeats, `sinceMs` after the brew timer ran out. Hard
+ * to ignore from the start, and harder as it waits: every 5 s for the first
+ * minute, then twice over and louder every 4 s until five minutes, then
+ * twice every 20 s until the hub closes the cycle by itself at ten minutes
+ * (by then nobody is in the room, and it should not drive the next person
+ * who walks in out again).
+ */
+export function pressCadence(sinceMs: number): { everyMs: number; times: number; loudness: number } | null {
+  if (sinceMs < 0 || sinceMs >= 10 * 60_000) return null;
+  if (sinceMs < 60_000) return { everyMs: 5_000, times: 1, loudness: 0.3 };
+  if (sinceMs < 5 * 60_000) return { everyMs: 4_000, times: 2, loudness: 0.4 };
+  return { everyMs: 20_000, times: 2, loudness: 0.4 };
 }
 
 /**
- * How the "press now" chime repeats, `sinceMs` after the brew timer ran out:
- * every 10 s for the first minute (it is ready, enjoy), then twice over every
- * 6 s until five minutes (someone has forgotten it), then twice every 30 s
- * until the hub closes the cycle by itself at ten minutes.
+ * How the boil sound repeats, `sinceMs` after this page saw the kettle come
+ * to the boil. A boiling kettle wants someone now, so it rings from the
+ * first moment: every 4 s for a minute, then twice over and louder every 3 s
+ * for a minute, then twice every 8 s for as long as it boils (it does not
+ * give up on a kettle that is boiling dry).
  */
-export function pressCadence(sinceMs: number): { everyMs: number; times: number } | null {
-  if (sinceMs < 0 || sinceMs >= 10 * 60_000) return null;
-  if (sinceMs < 60_000) return { everyMs: 10_000, times: 1 };
-  if (sinceMs < 5 * 60_000) return { everyMs: 6_000, times: 2 };
-  return { everyMs: 30_000, times: 2 };
+export function boilCadence(sinceMs: number): { everyMs: number; times: number; loudness: number } | null {
+  if (sinceMs < 0) return null;
+  if (sinceMs < 60_000) return { everyMs: 4_000, times: 1, loudness: 0.4 };
+  if (sinceMs < 2 * 60_000) return { everyMs: 3_000, times: 2, loudness: 0.6 };
+  return { everyMs: 8_000, times: 2, loudness: 0.6 };
 }
 
 // After a reload the choice is remembered, but the browser wants a tap first.

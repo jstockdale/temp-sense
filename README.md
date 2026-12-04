@@ -424,19 +424,34 @@ it works out:
 | Step | How it is seen |
 |---|---|
 | Burner lit | the reading starts a steady climb |
-| Time to the boil | the climb's slope, and what this kettle read at its last boil |
+| Time to the boil | the climb's slope and what this kettle read at its last boil, checked against how long it usually takes |
 | Boiling | the climb stops and the reading sits flat |
 | Burner off | a drop of a degree or two within one reading |
-| Poured | a jump of several degrees within one reading as the kettle is lifted |
-| Press | pour time plus the brew time (3 min 30 s unless changed under Edit) |
+| Pouring | a jump of several degrees within one reading as the kettle is lifted |
+| Brewing | the pour is over: half the time the kettle is usually away from the stove, between 5 and 10 s after it was lifted |
+| Press | the start of the brew plus the brew time (3 min 30 s unless changed under Edit) |
 
-When it is time to press, the panel inverts and says "Press now", the browser
-tab's title changes, and the page chimes if "Sound" has been switched on
-(browsers only allow sound after a tap on the page): every 10 s for the first
-minute, then twice over every 6 s until five minutes have passed, then twice
-every half minute until the hub closes the cycle by itself at ten minutes. A
-kettle left boiling gets two level notes when the boil is noticed and every
-half minute after, for four minutes.
+When it is time to press, the panel inverts and says "Press now" and the
+browser tab's title changes.
+
+With "Sound" switched on (browsers only allow sound after a tap on the page)
+each thing worth hearing has a sound of its own. Each comes in three or four
+versions: the Edit dialog plays them, and the one tapped last is the one that
+device uses. The table describes the first of each:
+
+| Sound | Means |
+|---|---|
+| Two bell strokes | the kettle is boiling: every 4 s for a minute, then twice over and louder every 3 s for a minute, then every 8 s until the burner is turned off or the kettle lifted |
+| Two soft low taps | the pour was seen and the brew timer has started |
+| A rising run of four notes, ending high | time to press |
+| Three rising notes | still waiting to be pressed: every 5 s for the first minute, then twice over and louder every 4 s until five minutes, then twice every 20 s until the hub closes the cycle by itself at ten minutes |
+| Low and high in turn, harsh | heating far faster than usual: probably an empty kettle. Every 5 s while it lasts |
+
+An empty kettle is recognised by how fast the reading climbs: with nothing
+to soak up the heat it rose 7 to 11 °C a minute, against 2.4 with water. Once
+the usual climb is known from a boil, a climb of two and a half times that or
+more, from 80 s after lighting, brings up a warning on the panel and the
+alarm. It was recorded once, so treat it as a help and not as a safeguard.
 
 "Pressed" closes the cycle and records that moment as the real press time;
 "Dismiss" closes it without one. Either way it joins the list of past cycles
@@ -455,17 +470,31 @@ restarts the brew from now, "Not heating" and "Cancel" clear a wrong guess.
 
 What to know about how far to trust it:
 
-- It was built from **three recorded runs** of one kettle on one burner
+- It was built from **five recorded runs** of one kettle on one burner
   (2026-12-02 and 03; the recordings are the test fixtures). On the first it
   placed the boil 6 s after the person at the stove called it and the pour
-  within a second of their message. Other kettles, burners and fill levels
-  have not been tried, and only two sensor positions.
+  within a second of their message. Other kettles and burners have not been
+  tried, and only three sensor positions.
 - The time-to-boil estimate aims at the reading this kettle boiled at last
-  time, and that reading depends on how much of the sensor's view the kettle
-  fills. **Moving the sensor or the kettle changes it**: after the sensor was
-  taken down and put back, the same boil read 58 degC instead of 45. The mode
-  notices when the reading climbs well past the old level, says there is no
-  estimate this time, and takes the new level from that boil.
+  time. Seen from one place that reading holds to within a degree however
+  full the kettle is, where the time it takes does not: 7 min 30 s one
+  afternoon and 9 min 30 s the next, with more and colder water. But the
+  reading depends on how much of the sensor's view the kettle fills, so
+  **moving the sensor or the kettle changes it**: after the sensor was taken
+  down and put back, the same boil read 58 degC instead of 45, and after a
+  nudge later the same day, 51. For the one run after such a move the
+  estimate is off (three minutes long, on the recorded one where the kettle
+  came to read lower); the boil is still found, and the new level is taken
+  from it. If the reading climbs past the old level instead, the estimate
+  switches to how long this kettle usually takes, and says so.
+- The boil is called when the climb stops. With nothing else to go on that
+  takes most of a minute of flat readings: 30 to 42 s after the first flat
+  reading on the five runs. Once the level is known it is called when the
+  reading is within 2 degC of it and climbing at half its earlier rate or
+  less, which was up to 16 s sooner on four of the runs, and 52 s sooner on
+  the fifth, where the climb rounded off slowly (4 s before the person at
+  the stove said "boiling", against 48 s after). It cannot be exact: the
+  reading is of the kettle's side, not the water.
 - The time-to-boil estimate needs one earlier boil to learn from, so the first
   boil with a kettle shows elapsed time only. On the recorded run, replayed
   with its own plateau, the estimate was about a minute late at two minutes in

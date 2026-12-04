@@ -19,9 +19,14 @@ export function formatBucket(ms: number): string {
   return 'daily';
 }
 
-/** "5 s ago", "12 min ago", "3 h ago", "2 days ago". */
-export function formatAge(seconds: number): string {
-  if (seconds < 1.5) return 'just now';
+/**
+ * "just now", "5 s ago", "12 min ago", "3 h ago", "2 days ago". Anything
+ * younger than `freshFor` seconds is "just now": set that a little above the
+ * time between readings, so that a sensor reporting on time says "just now"
+ * steadily instead of counting up and starting over with each reading.
+ */
+export function formatAge(seconds: number, freshFor = 1.5): string {
+  if (seconds < freshFor) return 'just now';
   if (seconds < 90) return `${Math.round(seconds)} s ago`;
   if (seconds < 90 * 60) return `${Math.round(seconds / 60)} min ago`;
   if (seconds < 36 * 3600) return `${Math.round(seconds / 3600)} h ago`;
