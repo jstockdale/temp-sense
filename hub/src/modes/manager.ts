@@ -159,7 +159,10 @@ export class ModeManager extends EventEmitter<{ change: [sensorId: string] }> {
   private build(sensorId: string): void {
     const settings = this.store.settings(sensorId);
     const saved: StoredCalibration = (settings.calibration.coffee as StoredCalibration | undefined) ?? EMPTY_COFFEE_CALIBRATION;
-    const engine = new CoffeeMode(this.coffeeConfig(settings), { plateauC: saved.plateauC, runs: saved.runs });
+    const engine = new CoffeeMode(this.coffeeConfig(settings), {
+      plateauC: saved.plateauC, runs: saved.runs, boilMs: saved.boilMs ?? null, climbPerMin: saved.climbPerMin ?? null,
+      awayMs: saved.awayMs ?? null,
+    });
     const running: Running = { engine, through: saved.through ?? 0 };
 
     const now = this.now();

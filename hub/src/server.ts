@@ -62,6 +62,8 @@ function cycleJson(cycle: CoffeeCycle): Record<string, unknown> {
     boil_at_ms: cycle.boilAt,
     burner_off_at_ms: cycle.burnerOffAt,
     pour_at_ms: cycle.pourAt,
+    // When the brew timer started: the end of the pour, or a tap on "Start brew timer".
+    brew_at_ms: cycle.brewAt,
     pour_manual: cycle.pourManual,
     press_at_ms: cycle.pressAt,
     ended_at_ms: cycle.endedAt,
@@ -79,6 +81,10 @@ export function modeJson(view: CoffeeView | null): Record<string, unknown> | nul
     progress: view.progress === null ? null : round(view.progress, 3),
     // True while heating once the reading is well past this kettle's usual boil level and still climbing.
     level_passed: view.levelPassed,
+    // "level" or "time": what the estimate goes by (see README, Coffee mode). Null with no estimate.
+    eta_basis: view.etaBasis,
+    // True once the reading has climbed far faster than with water in the kettle: probably empty.
+    too_fast: view.tooFast,
     confirmed: view.confirmed,
     kettle_away: view.kettleAway,
     steep_seconds: view.steepSeconds,
@@ -259,7 +265,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       mode: mode?.mode ?? null,
       mode_state: mode?.state ?? null,
       // Seconds until the steep timer runs out; negative once it has.
-      seconds_to_press: mode && pressAt !== null && (mode.state === 'steeping' || mode.state === 'press')
+      seconds_to_press: mode && pressAt !== null && (mode.state === 'pouring' || mode.state === 'steeping' || mode.state === 'press')
         ? Math.round((pressAt - at) / 1000)
         : null,
       online: ingest.isOnline(sensor, at),
