@@ -429,8 +429,15 @@ it works out:
 | Boiling | the reading reaches the level this kettle boiled at last time; failing that, the climb slows near that level, or stops and the reading sits flat |
 | Burner off | a drop of a degree or two within one reading |
 | Pouring | a jump of several degrees within one reading as the kettle is lifted |
-| Brewing | the pour is over: half the time the kettle is usually away from the stove, between 5 and 10 s after it was lifted |
+| Brewing | the pour is over: half the time the kettle is usually away from the stove, between 5 and 20 s after it was lifted |
 | Press | the start of the brew plus the brew time (3 min 30 s unless changed under Edit) |
+
+The time to the boil follows this run's own climb, so it can differ a good
+deal from one run to the next: a fuller kettle or a lower flame takes longer.
+When the estimate is a minute or more away from how long this kettle usually
+takes, the panel says so under the countdown, "Quicker than usual (usually
+about 7½ min)" or "Slower than usual", so that an unusual estimate can be
+told from a wrong one.
 
 When it is time to press, the panel inverts and says "Press now" and the
 browser tab's title changes.
@@ -515,6 +522,13 @@ What to know about how far to trust it:
   move). A smaller upward shift is not taken back: the boil is called
   early, about 25 s for each degree. Either way the level is learned again
   from where the climb really stops.
+- A boil called on the level is usually ended, by the pour, before the climb
+  can be seen to stop. Such a boil moves the learned level up, towards where
+  the reading stood when the burner went off or the kettle was lifted, if
+  that was higher; it never moves it down, since a lower reading may only
+  mean the kettle came off before it boiled. (Recorded: called at 46.4, the
+  reading sat at 47.8, the burner was turned down, the kettle was lifted
+  35 s after the call. Learned level: 46.45 to 46.97.)
 - The time-to-boil estimate needs one earlier boil to learn from, so the first
   boil with a kettle shows elapsed time only. On the recorded run, replayed
   with its own plateau, the estimate was about a minute late at two minutes in

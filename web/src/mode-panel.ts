@@ -96,7 +96,12 @@ export function describe(sensor: SensorJson, mode: ModeJson, now: number): Conte
                   'Going by how long this kettle usually takes. The reading is not where it was last time, ' +
                   'so the sensor or the kettle has probably been moved; the next estimate will use the new level.',
               }
-            : null),
+            : mode.pace !== null && mode.usual_boil_ms !== null
+              ? {
+                  kind: 'info',
+                  text: `${mode.pace === 'quicker' ? 'Quicker' : 'Slower'} than usual (usually about ${formatRough(mode.usual_boil_ms / 1000)})`,
+                }
+              : null),
           buttons: [startTimer, { action: 'reset', label: 'Not heating' }],
         };
       } else {

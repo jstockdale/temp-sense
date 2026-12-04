@@ -86,6 +86,9 @@ export function modeJson(view: CoffeeView | null): Record<string, unknown> | nul
     // True once the reading has climbed far faster than with water in the kettle: probably empty.
     too_fast: view.tooFast,
     coming_to_boil: view.comingToBoil,
+    // "quicker" or "slower": the estimate is a minute or more off this kettle's usual time. Null otherwise.
+    pace: view.pace,
+    usual_boil_ms: view.usualBoilMs,
     confirmed: view.confirmed,
     kettle_away: view.kettleAway,
     steep_seconds: view.steepSeconds,

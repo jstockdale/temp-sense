@@ -115,6 +115,15 @@ export interface CoffeeView {
    * where this kettle boils, or its climb has slowed to half.
    */
   comingToBoil: boolean;
+  /**
+   * While heating with an estimate by the level: whether this run looks like
+   * taking a minute or more less ("quicker") or more ("slower") than this
+   * kettle usually does, so that an unusual estimate can be told from a
+   * wrong one. Null when it is about as usual, or nothing is known to compare.
+   */
+  pace: 'quicker' | 'slower' | null;
+  /** How long this kettle usually takes from lit to the boil, when known. */
+  usualBoilMs: number | null;
   /** How far the reading has climbed towards the boil, 0 to 1, while heating. */
   progress: number | null;
   /**
@@ -202,7 +211,7 @@ const K = {
    */
   pourMs: 7 * SECOND,
   pourShortestMs: 5 * SECOND,
-  pourLongestMs: 10 * SECOND,
+  pourLongestMs: 20 * SECOND,
   /** A kettle away for longer than this was not just poured and refilled (recorded: 11 to 41 s). */
   awayLongestMs: 2 * MINUTE,
   /** Readings further apart than this mean the sensor was off or out of reach in between. */
@@ -269,6 +278,15 @@ const K = {
   etaAfterMs: 90 * SECOND,
   /** The estimate uses the slope of this much of the most recent climb. */
   etaWindowMs: 2 * MINUTE,
+  /**
+   * An estimate this far from the kettle's usual time is said to be quicker
+   * or slower than usual, and goes on being said until it is back within the
+   * smaller figure, so that it does not come and go. (Recorded: 5 min 46 s
+   * on a run that climbed 3.6 degC a minute, when the usual time stood at
+   * 7 min 23 s.)
+   */
+  paceShowMs: 60 * SECOND,
+  paceDropMs: 40 * SECOND,
   /** A boil only counts towards a learned plateau if it is within this of the last one. */
   plateauTolerance: 3,
   /**
@@ -333,6 +351,9 @@ export class CoffeeMode {
   private boilEta: number | null = null;
   private etaBasis: 'level' | 'time' | null = null;
   private levelPassed = false;
+  private pace: 'quicker' | 'slower' | null = null;
+  /** Pouring: how long this pour is given, settled when the kettle was lifted. */
+  private pourFor: number | null = null;
   /** Heating: readings in a row that were near the boil level with the climb slowing. */
   private nearRun = 0;
   /** Heating: readings in a row on which the climb had slowed, wherever the level is. */
@@ -341,12 +362,10 @@ export class CoffeeMode {
   private slowedAt: number | null = null;
   private comingToBoil = false;
   /**
-   * Boiling: what the reading stood at when the climb was seen to have
+   * Boiling: the level the reading stood at once the climb was seen to have
    * stopped. This is what is learned as the boil level. Null until then,
-   * which is only so for a boil called early; one that ends before the climb
-   * has been seen to stop teaches no level, because its readings may all be
-   * from just under the boil, and learning from those would walk the level
-   * down run by run.
+   * which is only so for a boil called early; what one of those teaches if
+   * it ends before the climb has been seen to stop is worked out in taught().
    */
   private boilLevel: number | null = null;
   /** Boiling, when called early: the slope of the climb in degrees a minute, to tell when it has stopped. */
@@ -445,9 +464,9 @@ export class CoffeeMode {
   /** Lets time pass with no reading: the steep timer running out, and timeouts. */
   advance(now: number): ModeEvent[] {
     const events: ModeEvent[] = [];
-    if (this.state === 'pouring' && this.cycle.pourAt !== null && now >= this.cycle.pourAt + this.pourMs()) {
+    if (this.state === 'pouring' && this.cycle.pourAt !== null && now >= this.cycle.pourAt + this.pourLength()) {
       // The water is in: the brew begins.
-      this.cycle.brewAt = this.cycle.pourAt + this.pourMs();
+      this.cycle.brewAt = this.cycle.pourAt + this.pourLength();
       this.enter('steeping', this.cycle.brewAt);
       events.push({ time: this.cycle.brewAt, type: 'brew', manual: false, detail: {} });
     }
@@ -511,6 +530,8 @@ export class CoffeeMode {
       etaBasis: this.state === 'heating' && this.boilEta !== null ? this.etaBasis : null,
       tooFast: this.state === 'heating' && this.tooFast,
       comingToBoil: this.state === 'heating' && this.comingToBoil,
+      pace: this.state === 'heating' ? this.pace : null,
+      usualBoilMs: this.calibration.boilMs ?? null,
       progress,
       levelPassed,
       confirmed: this.state !== 'heating' || this.heatingConfirmed,
@@ -525,7 +546,7 @@ export class CoffeeMode {
 
   private pressAt(): number | null {
     // While the pour is still going on, the brew is due to start when it ends.
-    const brewAt = this.cycle.brewAt ?? (this.cycle.pourAt === null ? null : this.cycle.pourAt + this.pourMs());
+    const brewAt = this.cycle.brewAt ?? (this.cycle.pourAt === null ? null : this.cycle.pourAt + this.pourLength());
     return brewAt === null ? null : brewAt + this.config.steepSeconds * SECOND;
   }
 
@@ -533,12 +554,22 @@ export class CoffeeMode {
    * How long after the kettle is lifted the water is taken to be in. The
    * reading only shows the kettle leaving and coming back, and it comes back
    * after being topped up at the tap; the pour is over about halfway through
-   * that, so: half the usual time away, kept between 5 and 10 s (what a pour
-   * was said to take at the stove). 7 s until a return has been timed.
+   * that, so: half the usual time away, kept between 5 and 20 s (the range
+   * asked for at the stove). 7 s until a return has been timed.
    */
   private pourMs(): number {
     const away = this.calibration.awayMs ?? null;
     return away === null ? K.pourMs : Math.min(K.pourLongestMs, Math.max(K.pourShortestMs, Math.round(away / 2)));
+  }
+
+  /**
+   * How long this pour is given. Settled when the kettle is lifted: the
+   * kettle can be back on the stove before a longer pour is over, and what
+   * that return teaches is for the next pour, not for moving this one's
+   * press time while it is on the screen.
+   */
+  private pourLength(): number {
+    return this.pourFor ?? this.pourMs();
   }
 
   private enter(state: CoffeeState, time: number): void {
@@ -552,6 +583,8 @@ export class CoffeeMode {
       this.boilEta = null;
       this.etaBasis = null;
       this.levelPassed = false;
+      this.pace = null;
+      this.pourFor = null;
       this.tooFast = false;
       this.fastRun = 0;
       this.comingToBoil = false;
@@ -651,6 +684,7 @@ export class CoffeeMode {
         ? { wokeAt: woke.at, base: woke.base }
         : null;
     this.tooFast = false;
+    this.pace = null;
     this.fastRun = 0;
     this.nearRun = 0;
     this.slowRun = 0;
@@ -795,6 +829,17 @@ export class CoffeeMode {
         this.etaBasis = 'time';
       }
     }
+    // Is this run quicker or slower than the kettle usually is? Only where
+    // the estimate comes from the level: one that is the usual time has
+    // nothing to be compared with.
+    if (this.boilEta !== null && this.etaBasis === 'level' && usualMs !== null) {
+      const over = this.boilEta - start - usualMs;
+      const now = over < 0 ? 'quicker' : 'slower';
+      if (Math.abs(over) >= K.paceShowMs) this.pace = now;
+      else if (Math.abs(over) < K.paceDropMs || this.pace !== now) this.pace = null;
+    } else {
+      this.pace = null;
+    }
 
     this.comingToBoil = false;
     if (!this.heatingConfirmed || elapsed < K.boilMinMs || rise < K.boilMinRise || !climb) return;
@@ -890,14 +935,19 @@ export class CoffeeMode {
   }
 
   private whileBoiling(sample: Sample, events: ModeEvent[]): void {
-    const level = median(this.plateau);
+    // A boil called early may still be climbing its last degree, so a drop is
+    // measured from where the reading stands now, not from the middle of
+    // everything since the call. (Recorded: called at 46.4, sat at 47.8, then
+    // the burner was turned down and it read 45.9. Against the middle of the
+    // lot that was no drop, and 45.9 was learned as the level.)
+    const level = this.boilClimb !== null ? this.top() : median(this.plateau);
     if (sample.value <= level - K.offDrop) {
       // Two readings in a row below the plateau: the burner is off.
       if (this.offCandidate === null) {
         this.offCandidate = sample.time;
         return;
       }
-      this.learnPlateau(this.boilLevel);
+      this.learnPlateau(this.taught());
       this.cycle.burnerOffAt = this.offCandidate;
       events.push({ time: this.offCandidate, type: 'burner_off', manual: false, detail: { boiled: true } });
       this.enter('resting', this.cycle.burnerOffAt);
@@ -929,12 +979,35 @@ export class CoffeeMode {
       }
       if (this.boilLevel === null) {
         // Has the climb stopped yet? Where the reading stands then is what this boil teaches.
+        // (Stopped, not falling: a reading on its way down is the burner going off.)
         const recent = this.slopePerMinute(K.stallWindowMs, sample.time);
-        if (recent !== null && recent <= Math.max(K.stallFloor, K.stallFraction * this.boilClimb)) {
-          this.boilLevel = median(this.plateau.slice(-4));
+        if (recent !== null && recent <= Math.max(K.stallFloor, K.stallFraction * this.boilClimb) && recent >= -K.stallFloor) {
+          this.boilLevel = this.top();
         }
       }
     }
+  }
+
+  /** Where the reading stands during a boil: the middle of the last four readings at the boil. */
+  private top(): number {
+    return median(this.plateau.slice(-4));
+  }
+
+  /**
+   * The level this boil teaches, as it ends with the burner going off or the
+   * kettle being lifted. Where the climb was seen to stop, that level. A boil
+   * called early and ended before that could be seen (the usual case: the
+   * boil is called, someone comes and pours) teaches where the reading stood
+   * at the end, but only if that is above the level already known: the
+   * kettle was on the burner at that reading, so the known level was too low
+   * for this run. A reading below the known level teaches nothing, since it
+   * may only mean the kettle was taken off before it boiled.
+   */
+  private taught(): number | null {
+    if (this.boilLevel !== null || this.boilClimb === null) return this.boilLevel;
+    const known = this.calibration.plateauC;
+    const top = this.top();
+    return known !== null && top > known ? top : null;
   }
 
   /**
@@ -988,9 +1061,10 @@ export class CoffeeMode {
       events.push({ time: liftedAt, type: 'kettle_lifted', manual: false, detail: {} });
       return true;
     }
-    if (this.state === 'boiling' && this.plateau.length >= 3) this.learnPlateau(this.boilLevel);
+    if (this.state === 'boiling' && this.plateau.length >= 3) this.learnPlateau(this.taught());
     this.cycle.pourAt = liftedAt;
     this.cycle.pourManual = false;
+    this.pourFor = this.pourMs();
     this.timingAway = true;
     events.push({
       time: liftedAt,

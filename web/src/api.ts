@@ -44,6 +44,10 @@ export interface ModeJson {
   too_fast: boolean;
   /** While heating: the boil looks to be seconds away or just begun, but cannot be called yet. */
   coming_to_boil: boolean;
+  /** While heating: the estimate is a minute or more shorter or longer than this kettle's usual time. */
+  pace: 'quicker' | 'slower' | null;
+  /** How long this kettle usually takes from lit to the boil, when known. */
+  usual_boil_ms: number | null;
   /** While heating: false until the hub is sure it is the burner. */
   confirmed: boolean;
   kettle_away: boolean;
