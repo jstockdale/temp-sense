@@ -54,8 +54,38 @@ const second: Sample[] = load('fixtures/kettle-gas-2.csv');
 // pulled out and put back, then carried to the kitchen and taped up.
 const handling: Sample[] = load('fixtures/handling-1.csv');
 
+// 2026-12-06, 18:20 to 18:50 UTC: coffee, and then the kettle put back on for
+// more hot water while the coffee was still brewing. Kettle lifted for the
+// coffee at 18:34:29, back (topped up with cold water) at 18:35:04, burner
+// relit at about 18:36:55, "press now" due at 18:38:12, kettle lifted again
+// at 18:40:51 and back 11 s later without being topped up. The hub as it then
+// was dropped "press now" for "heating" at 18:39:06, never recorded the press,
+// and started a second brew timer for the hot water.
+const eighth: Sample[] = load('fixtures/kettle-gas-8.csv');
+
 function replay(mode: CoffeeMode, samples: Sample[]): ModeEvent[] {
   return samples.flatMap((sample) => mode.push(sample));
+}
+
+/** Feeds a recording to a mode a stretch at a time, so that it can be looked at, or told something, part way through. */
+function player(mode: CoffeeMode, samples: Sample[]) {
+  let next = 0;
+  const events: ModeEvent[] = [];
+  return {
+    events,
+    /** Feeds every reading up to `time` and returns what the page would then show. */
+    to(time: number) {
+      while (next < samples.length && samples[next]!.time <= time) events.push(...mode.push(samples[next++]!));
+      return mode.view(time);
+    },
+    /** Something done on the page at `time`. */
+    tap(time: number, action: string, target?: number | 'kettle') {
+      this.to(time);
+      const made = mode.command(time, action, target);
+      events.push(...made);
+      return made;
+    },
+  };
 }
 
 const timeOf = (events: ModeEvent[], type: string): number => {
@@ -440,24 +470,32 @@ describe('coffee mode on made-up curves', () => {
     expect(mode.view(T0 + 12 * MINUTE).state).toBe('idle');
   });
 
-  it('starts the next round when the burner is lit again before "done" was tapped', () => {
+  it('keeps "press now" up when the burner is lit again before anyone has tapped it', () => {
     const mode = new CoffeeMode({ steepSeconds: 60 }, { plateauC: 45.6, runs: 2 });
     const samples = room(300);
     replay(mode, samples);
     const poured = T0 + 5 * MINUTE;
     mode.command(poured, 'pour');
-    // Nobody taps Done. Three minutes later the kettle goes back on.
+    // Nobody taps Pressed. Three minutes later the kettle goes back on.
     const lit = poured + 3 * MINUTE;
     const events = replay(mode, [
       ...synth(poured + 5 * SECOND, 170, () => 24.4),
       ...synth(lit, 200, climb),
     ]);
-    expect(events.map((e) => e.type)).toEqual(['press_due', 'cycle', 'heating']);
-    expect(events[1]!.detail).toMatchObject({ how: 'next_started', pour_at: poured });
+    // The brew is not closed for it: it is still waiting to be pressed.
+    expect(events.map((e) => e.type)).toEqual(['press_due', 'heating']);
     expect(Math.abs(timeOf(events, 'heating') - lit)).toBeLessThanOrEqual(10 * SECOND);
     const view = mode.view(lit + 200 * SECOND);
-    expect(view).toMatchObject({ state: 'heating', confirmed: true, cycle: { pourAt: null } });
-    expect(view.lastCycle).toMatchObject({ pourAt: poured });
+    expect(view).toMatchObject({ state: 'press', confirmed: true, cycle: { pourAt: poured, pressAt: poured + MINUTE } });
+    expect(view.kettle).toMatchObject({ state: 'heating', forWater: true, heatingAt: timeOf(events, 'heating') });
+    expect(view.brews).toHaveLength(1);
+
+    // Pressed, late: recorded with the time it really was.
+    const pressed = mode.command(lit + 210 * SECOND, 'pressed');
+    expect(pressed.map((e) => e.type)).toEqual(['pressed', 'cycle']);
+    expect(pressed[1]!.detail).toMatchObject({ how: 'pressed', pour_at: poured, pressed_at: lit + 210 * SECOND });
+    // The kettle is now the only thing going on, and still for hot water.
+    expect(mode.view(lit + 211 * SECOND)).toMatchObject({ state: 'heating', brews: [], kettle: { state: 'heating', forWater: true } });
   });
 
   it('stays on "press now" when something warm passes while it waits', () => {
@@ -491,12 +529,12 @@ describe('modes in the hub', () => {
     for (const close of closers.splice(0)) await close();
   });
 
-  function hub(startAt: number) {
+  function hub(startAt: number, samples: Sample[] = recording) {
     const clock = { now: startAt };
     const store = new Store(':memory:', 30);
     store.insertAll(
-      recording.map((sample, i) => ({
-        sensorId: SENSOR, seq: i, objectC: sample.value, ambientC: 25, source: 'ble' as const, rssi: -55, time: sample.time,
+      samples.map((sample, i) => ({
+        sensorId: SENSOR, seq: i, objectC: sample.value, ambientC: sample.ambient ?? 25, source: 'ble' as const, rssi: -55, time: sample.time,
       })),
     );
     const ingest = new Ingest(store, { dedupWindowMs: 60_000, staleAfterMs: 60_000 });
@@ -585,6 +623,62 @@ describe('modes in the hub', () => {
     expect(done.statusCode).toBe(200);
     expect(done.json().mode).toMatchObject({ state: 'idle' });
     expect(done.json().mode.last_cycle.ended_at_ms).toBe(utc('07:42:40'));
+  });
+
+  it('keeps two brews apart through the page, the store and a restart', async () => {
+    const at = (hms: string): number => Date.parse(`2026-12-06T${hms}Z`);
+    // The eighth recording, half a minute after the kettle was lifted for hot water.
+    const { app, clock, modes, store } = hub(at('18:41:20'), eighth);
+    modes.update(SENSOR, { mode: 'coffee' });
+    const url = `/api/sensors/${encodeURIComponent(SENSOR)}/command`;
+    const post = (payload: object) => app.inject({ method: 'POST', url, headers: json, payload });
+
+    const before = (await app.inject('/api/sensors')).json()[0].mode;
+    expect(before).toMatchObject({ state: 'press', kettle: { state: 'idle', for_water: false }, brews: [{ state: 'press' }] });
+    expect(Math.abs(before.water_pour.at_ms - at('18:40:51'))).toBeLessThanOrEqual(2 * SECOND);
+    const first: number = before.brews[0].id;
+    const water: number = before.water_pour.id;
+    // What is easy to poll says the same as the page's first line.
+    expect((await app.inject('/api/current')).json()).toMatchObject({ mode_state: 'press' });
+
+    // "That was a brew: time it".
+    const claimed = (await post({ action: 'brew_pour', brew: water })).json().mode;
+    expect(claimed.water_pour).toBeNull();
+    expect(claimed.brews.map((brew: { id: number; state: string }) => [brew.id, brew.state])).toEqual([[first, 'press'], [water, 'steeping']]);
+    expect(claimed.brews[1].cycle.pour_at_ms).toBe(before.water_pour.at_ms);
+
+    // "Pressed" on the first.
+    clock.now = at('18:41:40');
+    const pressed = (await post({ action: 'pressed', brew: first })).json().mode;
+    expect(pressed).toMatchObject({ state: 'steeping', brews: [{ id: water, state: 'steeping' }] });
+    expect(pressed.last_cycle).toMatchObject({ pressed_at_ms: at('18:41:40') });
+    expect((await app.inject('/api/current')).json().seconds_to_press).toBe(Math.round((claimed.brews[1].cycle.press_at_ms - at('18:41:40')) / 1000));
+
+    // Each tap is stored with what it was tapped on ...
+    const taps = store.events(SENSOR, at('18:00:00'), at('19:00:00'), 'manual');
+    expect(taps.map((e) => [e.type, e.detail])).toEqual([
+      ['brew_claimed', { pour_at: before.water_pour.at_ms }],
+      ['pressed', { brew: first }],
+    ]);
+
+    // ... so a hub started later on the same data comes to the same place.
+    const ingest = new Ingest(store, { dedupWindowMs: 60_000, staleAfterMs: 60_000 });
+    const again = new ModeManager(store, ingest, () => at('18:42:30'));
+    again.start();
+    closers.push(() => again.stop());
+    const rebuilt = again.view(SENSOR)!;
+    expect(rebuilt.brews.map((brew) => [brew.id, brew.state])).toEqual([[water, 'steeping']]);
+    expect(rebuilt).toMatchObject({ state: 'steeping', waterPour: null, cycle: { pourAt: before.water_pour.at_ms } });
+    // One line in the history for the coffee, with when it was really pressed; none yet for the second brew.
+    const cycles = store.events(SENSOR, at('18:00:00'), at('19:00:00')).filter((e) => e.type === 'cycle');
+    expect(cycles.map((e) => [e.detail.how, e.detail.pressed_at])).toEqual([['pressed', at('18:41:40')]]);
+
+    // Bad targets are refused with a reason; one for a brew that has gone changes nothing.
+    expect((await post({ action: 'pressed', brew: 'first' })).statusCode).toBe(400);
+    expect((await post({ action: 'reset', target: 'stove' })).statusCode).toBe(400);
+    const gone = await post({ action: 'pressed', brew: first });
+    expect(gone.statusCode).toBe(200);
+    expect(gone.json().mode.brews).toHaveLength(1);
   });
 
   it('refuses bad settings and commands', async () => {
@@ -1269,5 +1363,410 @@ describe('what a boil called from the level teaches when it is cut short', () =>
     expect(after.runs).toBe(2);
     // How long it took is still learned.
     expect(after.boilMs).toBeLessThan(400_000);
+  });
+});
+
+// The eighth recording (see where it is loaded). What the hub held that
+// morning is not on record; these are close to it: the boil was called at
+// 51.5, and the kettle's last return had taken 26 s.
+describe('the kettle put back on while a brew is being timed', () => {
+  const at = (hms: string): number => Date.parse(`2026-12-06T${hms}Z`);
+  const fresh = (): CoffeeMode =>
+    new CoffeeMode({ steepSeconds: 210 }, { plateauC: 51.5, runs: 3, boilMs: 400_000, climbPerMin: 3.5, awayMs: 26_000 });
+  const times = (events: ModeEvent[], type: string): number[] => events.filter((e) => e.type === type).map((e) => e.time);
+  // After the coffee's pour the kettle was away 35 s, so the usual time away
+  // became 29.6 s (six tenths of 26, four of 35), and a pour is given half that.
+  const POUR = 14_800;
+
+  it('keeps the brew timer, and follows the kettle beside it', () => {
+    const run = player(fresh(), eighth);
+
+    // The burner was relit at about 18:36:55, two minutes into the steep. Shown within a minute.
+    expect(run.to(at('18:36:30'))).toMatchObject({ state: 'steeping', kettle: { state: 'idle' } });
+    const guessed = run.to(at('18:37:50'));
+    expect(guessed).toMatchObject({ state: 'steeping', confirmed: false, kettle: { state: 'heating', forWater: true } });
+    expect(guessed.brews).toHaveLength(1);
+
+    // "Press now" arrives on time and stays, with the kettle heating beside it.
+    const due = run.to(at('18:39:30'));
+    expect(due).toMatchObject({ state: 'press', confirmed: true, kettle: { state: 'heating', forWater: true } });
+    const [brewAt] = times(run.events, 'brew');
+    expect(times(run.events, 'press_due')).toEqual([brewAt! + 210 * SECOND]);
+    expect(due.cycle.pressAt).toBe(brewAt! + 210 * SECOND);
+
+    // The second burner is put where the climb began, not two minutes on.
+    const lit = times(run.events, 'heating');
+    expect(lit).toHaveLength(2);
+    expect(lit[1]!).toBeGreaterThan(at('18:36:40'));
+    expect(lit[1]!).toBeLessThan(at('18:37:10'));
+
+    // It comes to the boil while the coffee still waits, and both are shown.
+    const boiling = run.to(at('18:40:45'));
+    expect(boiling).toMatchObject({ state: 'press', kettle: { state: 'boiling', forWater: true } });
+    expect(boiling.kettle.boilAt).toBeLessThan(at('18:40:40'));
+
+    // Nothing the kettle did closed the brew.
+    run.to(at('18:41:30'));
+    expect(run.events.filter((e) => e.type === 'cycle')).toEqual([]);
+    expect(run.to(at('18:41:30'))).toMatchObject({ state: 'press', brews: [{ state: 'press' }] });
+  });
+
+  it('takes the second pour as hot water: no second timer', () => {
+    const run = player(fresh(), eighth);
+    const view = run.to(at('18:41:30'));
+    const pours = run.events.filter((e) => e.type === 'pour');
+    expect(pours).toHaveLength(2);
+    expect(pours[0]!.detail.water).toBeUndefined();
+    expect(pours[1]!.detail.water).toBe(true);
+    expect(Math.abs(pours[1]!.time - at('18:40:51'))).toBeLessThanOrEqual(2 * SECOND);
+    expect(times(run.events, 'brew')).toHaveLength(1);
+    expect(view.brews).toHaveLength(1);
+    expect(view.kettle).toMatchObject({ state: 'idle', forWater: false });
+    // It is kept, in case it was a brew after all.
+    expect(view.waterPour).toEqual({ id: pours[1]!.time, at: pours[1]!.time });
+  });
+
+  it('lists the hot water as a boil with no brew once it can no longer be made one', () => {
+    const mode = fresh();
+    const run = player(mode, eighth);
+    run.to(at('18:49:58'));
+    const pour = run.events.filter((e) => e.type === 'pour')[1]!;
+    // Nobody tapped Pressed: the brew closed by itself ten minutes after it was due.
+    expect(run.events.filter((e) => e.type === 'cycle').map((e) => e.detail.how)).toEqual(['timeout']);
+    expect(mode.view(at('18:50:00')).waterPour).not.toBeNull();
+
+    const later = mode.advance(at('18:51:00'));
+    expect(later.map((e) => e.type)).toEqual(['cycle']);
+    expect(later[0]!.time).toBe(pour.time + 10 * MINUTE);
+    expect(later[0]!.detail).toMatchObject({ how: 'water', pour_at: pour.time, brew_at: null, press_at: null, pressed_at: null });
+    expect(later[0]!.detail.heating_at).toBe(times(run.events, 'heating')[1]);
+    expect(mode.view(at('18:51:00'))).toMatchObject({ state: 'idle', waterPour: null, brews: [] });
+    // "Last time" on the idle page is still the coffee, not the top-up.
+    expect(mode.view(at('18:51:00')).lastCycle).toMatchObject({ heatingAt: times(run.events, 'heating')[0] });
+  });
+
+  it('makes it a second brew when told, timed from the pour and not from the tap', () => {
+    const mode = fresh();
+    const run = player(mode, eighth);
+    const before = run.to(at('18:41:30'));
+    const first = before.brews[0]!.id;
+    const water = before.waterPour!;
+
+    const made = run.tap(at('18:41:30'), 'brew_pour', water.id);
+    // The brew began when the pour was over, not when the button was tapped.
+    expect(made.map((e) => `${e.type}${e.manual ? '*' : ''}`)).toEqual(['brew_claimed*', 'brew']);
+    expect(made[0]!.detail).toEqual({ pour_at: water.at });
+    expect(made[1]!.time).toBe(water.at + POUR);
+
+    const both = mode.view(at('18:41:31'));
+    expect(both.waterPour).toBeNull();
+    expect(both.brews.map((brew) => [brew.id, brew.state])).toEqual([[first, 'press'], [water.id, 'steeping']]);
+    expect(both.brews[1]!.cycle).toMatchObject({
+      pourAt: water.at, brewAt: water.at + POUR, pressAt: water.at + POUR + 210 * SECOND, pourManual: false,
+      // It carries the boil its water came from, not the first one.
+      heatingAt: times(run.events, 'heating')[1],
+    });
+    // The first one is still what the page shows first.
+    expect(both).toMatchObject({ state: 'press', cycle: { pourAt: before.cycle.pourAt } });
+
+    // Each is pressed by itself.
+    const pressed = run.tap(at('18:42:00'), 'pressed', first);
+    expect(pressed.map((e) => e.type)).toEqual(['pressed', 'cycle']);
+    expect(pressed[0]!.detail).toEqual({ brew: first });
+    expect(pressed[1]!.detail).toMatchObject({ how: 'pressed', pour_at: before.cycle.pourAt, pressed_at: at('18:42:00') });
+    expect(mode.view(at('18:42:01'))).toMatchObject({ state: 'steeping', brews: [{ id: water.id }] });
+
+    const due = run.to(at('18:44:40'));
+    expect(due).toMatchObject({ state: 'press', brews: [{ id: water.id, state: 'press' }] });
+    expect(times(run.events, 'press_due')[1]).toBe(water.at + POUR + 210 * SECOND);
+    // And the second, when its turn comes, is listed as a brew: not also as hot water.
+    run.tap(at('18:45:00'), 'pressed', water.id);
+    run.to(at('18:49:58'));
+    mode.advance(at('18:55:00')).forEach((e) => run.events.push(e));
+    expect(run.events.filter((e) => e.type === 'cycle').map((e) => e.detail.how)).toEqual(['pressed', 'pressed']);
+  });
+
+  it('goes straight to "press now" if told long after the pour', () => {
+    const mode = fresh();
+    const run = player(mode, eighth);
+    const water = run.to(at('18:46:00')).waterPour!;
+    const made = run.tap(at('18:46:00'), 'brew_pour');
+    expect(made.map((e) => [e.type, e.time])).toEqual([
+      ['brew_claimed', at('18:46:00')],
+      ['brew', water.at + POUR],
+      ['press_due', water.at + POUR + 210 * SECOND],
+    ]);
+    expect(mode.view(at('18:46:01')).brews.map((brew) => brew.state)).toEqual(['press', 'press']);
+  });
+
+  it('acts on the brew a button names, and on nothing if that brew has gone', () => {
+    const mode = fresh();
+    const run = player(mode, eighth);
+    const before = run.to(at('18:41:30'));
+    const first = before.brews[0]!.id;
+    const second = before.waterPour!.id;
+    run.tap(at('18:41:30'), 'brew_pour');
+
+    // "Cancel" on the second: it was not a brew. No line in the history for it.
+    const cancelled = run.tap(at('18:41:40'), 'reset', second);
+    expect(cancelled).toEqual([{ time: at('18:41:40'), type: 'reset', manual: true, detail: { from: 'steeping', brew: second } }]);
+    expect(mode.view(at('18:41:41')).brews.map((brew) => brew.id)).toEqual([first]);
+
+    // A tap that arrives for a brew no longer there does nothing.
+    expect(run.tap(at('18:41:45'), 'pressed', second)).toEqual([]);
+    expect(run.tap(at('18:41:46'), 'pour', second)).toEqual([]);
+    expect(mode.view(at('18:41:47')).brews.map((brew) => [brew.id, brew.state])).toEqual([[first, 'press']]);
+
+    // "Restart timer" on the first restarts that one.
+    const restarted = run.tap(at('18:41:50'), 'pour', first);
+    expect(restarted).toEqual([{ time: at('18:41:50'), type: 'pour', manual: true, detail: { brew: first } }]);
+    expect(mode.view(at('18:41:51'))).toMatchObject({
+      state: 'steeping', brews: [{ id: first, cycle: { pourAt: at('18:41:50'), pressAt: at('18:41:50') + 210 * SECOND } }],
+    });
+  });
+
+  it('shows first the brew to be pressed soonest', () => {
+    const mode = fresh();
+    const run = player(mode, eighth);
+    const before = run.to(at('18:41:30'));
+    const first = before.brews[0]!.id;
+    const second = before.waterPour!.id;
+    run.tap(at('18:41:30'), 'brew_pour');
+    // The first one's timer is restarted by hand: it is now due after the second.
+    run.tap(at('18:42:00'), 'pour', first);
+    const view = mode.view(at('18:42:01'));
+    expect(view.brews.map((brew) => brew.id)).toEqual([second, first]);
+    expect(view).toMatchObject({ state: 'steeping', cycle: { pourAt: before.waterPour!.at } });
+    // A tap that names no brew is taken to mean that one.
+    expect(run.tap(at('18:42:10'), 'done')[1]!.detail).toMatchObject({ how: 'done', pour_at: before.waterPour!.at });
+  });
+
+  it('does not take one stray reading for the kettle coming back or being lifted', () => {
+    // Two in this recording. At 18:34:40, with the kettle away for the pour,
+    // one reading of 50.6 between 64.8 and 61.5: it was taken for the kettle
+    // coming back after 11 s, and that was learned as how long a pour takes.
+    // At 18:42:05, one reading of 44.2 between 52.5 and 52.4.
+    const mode = fresh();
+    const run = player(mode, eighth);
+    run.to(at('18:36:30'));
+    const back = times(run.events, 'kettle_back');
+    expect(back).toHaveLength(1);
+    expect(Math.abs(back[0]! - at('18:35:04'))).toBeLessThanOrEqual(SECOND);
+    expect(times(run.events, 'kettle_lifted')).toEqual([]);
+    expect(mode.getCalibration().awayMs).toBe(29_600);
+
+    run.to(at('18:49:58'));
+    expect(times(run.events, 'kettle_lifted')).toEqual([]);
+    expect(times(run.events, 'kettle_back')).toHaveLength(2); // the coffee's pour, and the hot water's
+  });
+
+  it('"Not heating" on the kettle leaves the brew alone', () => {
+    const mode = fresh();
+    const run = player(mode, eighth);
+    run.to(at('18:39:30'));
+    const stopped = run.tap(at('18:39:30'), 'reset', 'kettle');
+    expect(stopped).toEqual([{ time: at('18:39:30'), type: 'reset', manual: true, detail: { from: 'heating', target: 'kettle' } }]);
+    expect(mode.view(at('18:39:31'))).toMatchObject({ state: 'press', kettle: { state: 'idle' }, brews: [{ state: 'press' }] });
+    // And with the kettle idle it does nothing at all.
+    expect(mode.command(at('18:39:32'), 'reset', 'kettle')).toEqual([]);
+  });
+
+  it('learns nothing about the usual time or the pour from the warm kettle and its hot water', () => {
+    const mode = fresh();
+    const run = player(mode, eighth);
+    run.to(at('18:36:30'));
+    const before = mode.getCalibration();
+
+    // While it heats: no "quicker than usual", and no estimate from the usual time.
+    for (let time = at('18:37:00'); time <= at('18:40:50'); time += 2 * SECOND) {
+      const view = run.to(time);
+      expect(view.pace).toBeNull();
+      expect(view.etaBasis).not.toBe('time');
+    }
+    run.to(at('18:49:58'));
+    const after = mode.getCalibration();
+    // Lit to the boil in three minutes from 44 degC: not how long this kettle takes.
+    expect(after.boilMs).toBe(before.boilMs);
+    expect(after.climbPerMin).toBe(before.climbPerMin);
+    // Back in 11 s without being topped up: not how long a brew's pour takes.
+    expect(after.awayMs).toBe(before.awayMs);
+  });
+});
+
+describe('which kettles are for hot water', () => {
+  const T0 = utc('12:00:00');
+  // Lit at t=0: a 2 degC jump from the flame, then 2.3 degC a minute; boils at 45.6 after 500 s.
+  const climb = (t: number): number => 26.4 + (2.3 / 60) * t;
+  const known = { plateauC: 45.6, runs: 2 };
+  /** A kettle lit at `lit` that boils, is lifted for 15 s and comes back cooler. */
+  const boilAndPour = (lit: number): Sample[] => [
+    ...synth(lit, 505, climb),
+    ...synth(lit + 510 * SECOND, 10, () => 58),
+    ...synth(lit + 525 * SECOND, 60, () => 43.5),
+  ];
+
+  it('a kettle lit after the brew was put away is an ordinary round, with its own timer', () => {
+    const mode = new CoffeeMode({ steepSeconds: 60 }, known);
+    replay(mode, synth(T0, 300, () => 24.4));
+    const poured = T0 + 5 * MINUTE;
+    mode.command(poured, 'pour');
+    replay(mode, synth(poured + 5 * SECOND, 60, () => 24.4));
+    mode.command(poured + 70 * SECOND, 'pressed');
+    replay(mode, synth(poured + 75 * SECOND, 100, () => 24.4));
+
+    const lit = poured + 3 * MINUTE;
+    const events = replay(mode, boilAndPour(lit));
+    // (The 60 s timer runs out before the recording ends.)
+    expect(events.map((e) => e.type)).toEqual(['heating', 'boil', 'pour', 'brew', 'kettle_back', 'press_due']);
+    expect(events.find((e) => e.type === 'pour')!.detail.water).toBeUndefined();
+    expect(mode.view(lit + 585 * SECOND)).toMatchObject({ state: 'press', waterPour: null, kettle: { state: 'idle', forWater: false } });
+  });
+
+  it('a kettle lit during a brew is still for hot water if the brew is put away before it is poured', () => {
+    const mode = new CoffeeMode({ steepSeconds: 60 }, known);
+    replay(mode, synth(T0, 300, () => 24.4));
+    const poured = T0 + 5 * MINUTE;
+    mode.command(poured, 'pour');
+    const lit = poured + 30 * SECOND;
+    replay(mode, synth(poured + 5 * SECOND, 20, () => 24.4));
+    const samples = boilAndPour(lit);
+    const events = replay(mode, samples.filter((s) => s.time <= lit + 200 * SECOND));
+    expect(mode.view(lit + 200 * SECOND)).toMatchObject({ state: 'press', kettle: { state: 'heating', forWater: true } });
+    events.push(...mode.command(lit + 201 * SECOND, 'pressed'));
+    events.push(...replay(mode, samples.filter((s) => s.time > lit + 200 * SECOND)));
+
+    expect(events.map((e) => e.type)).toEqual(['press_due', 'heating', 'pressed', 'cycle', 'boil', 'pour', 'kettle_back']);
+    expect(events.find((e) => e.type === 'pour')!.detail.water).toBe(true);
+    expect(mode.view(lit + 580 * SECOND)).toMatchObject({ state: 'idle', brews: [] });
+    expect(mode.view(lit + 580 * SECOND).waterPour).not.toBeNull();
+  });
+
+  it('so is one lit a moment before the brew is put away, though it is only noticed after', () => {
+    const mode = new CoffeeMode({ steepSeconds: 60 }, known);
+    replay(mode, synth(T0, 300, () => 24.4));
+    const poured = T0 + 5 * MINUTE;
+    mode.command(poured, 'pour');
+    replay(mode, synth(poured + 5 * SECOND, 80, () => 24.4));
+    const lit = poured + 90 * SECOND;
+    const samples = boilAndPour(lit);
+    // Pressed 10 s after the burner was lit: too soon for the hub to have seen it.
+    replay(mode, samples.filter((s) => s.time <= lit + 10 * SECOND));
+    expect(mode.view(lit + 10 * SECOND).kettle.state).toBe('idle');
+    mode.command(lit + 11 * SECOND, 'pressed');
+    const events = replay(mode, samples.filter((s) => s.time > lit + 10 * SECOND));
+    expect(events.find((e) => e.type === 'pour')!.detail.water).toBe(true);
+    expect(events.map((e) => e.type)).not.toContain('brew');
+  });
+
+  it('a timer started by hand while the hot-water kettle heats is a brew like any other', () => {
+    const mode = new CoffeeMode({ steepSeconds: 60 }, known);
+    replay(mode, synth(T0, 300, () => 24.4));
+    const poured = T0 + 5 * MINUTE;
+    mode.command(poured, 'pour');
+    const lit = poured + 30 * SECOND;
+    const samples = boilAndPour(lit);
+    replay(mode, [...synth(poured + 5 * SECOND, 20, () => 24.4), ...samples.filter((s) => s.time <= lit + 200 * SECOND)]);
+    mode.command(lit + 201 * SECOND, 'done');
+    // Only the kettle is on the page now. "Start brew timer" there starts a brew from its water.
+    const started = mode.command(lit + 300 * SECOND, 'pour');
+    expect(started).toEqual([{ time: lit + 300 * SECOND, type: 'pour', manual: true, detail: {} }]);
+    const view = mode.view(lit + 301 * SECOND);
+    expect(view).toMatchObject({ state: 'steeping', kettle: { state: 'idle' } });
+    expect(view.brews[0]!.cycle).toMatchObject({ pourAt: lit + 300 * SECOND, pourManual: true });
+    expect(Math.abs(view.brews[0]!.cycle.heatingAt! - lit)).toBeLessThanOrEqual(10 * SECOND);
+  });
+});
+
+// 2026-12-07, 17:00 to 17:17 UTC. Burner lit at about 17:04:36. At 17:11:50,
+// with the kettle still heating, one reading of 35.3 between 48.5 and 50.5
+// (something passing in front of the sensor). The hub as it then was took it
+// for the kettle being lifted: "pour", "kettle back" three seconds later, and
+// a brew timer started five minutes before there was any coffee. Burner off
+// at 17:14:08, kettle really lifted at 17:15:27 and back at 17:15:50, with
+// one more stray reading (54.7 between 71.9 and 70.9) while it was away.
+const ninth: Sample[] = load('fixtures/kettle-gas-9.csv');
+
+describe('one stray reading', () => {
+  const at = (hms: string): number => Date.parse(`2026-12-07T${hms}Z`);
+  // What the hub held that morning.
+  const fresh = (): CoffeeMode =>
+    new CoffeeMode({ steepSeconds: 210 }, { plateauC: 53.32, runs: 3, boilMs: 407_731, climbPerMin: 3.81, awayMs: 16_188 });
+
+  it('is not a pour while the kettle heats', () => {
+    const mode = fresh();
+    const run = player(mode, ninth);
+    // Half a minute after it: still the kettle, no brew, nothing learned about pours.
+    const view = run.to(at('17:12:20'));
+    expect(view.brews).toEqual([]);
+    expect(view.kettleAway).toBe(false);
+    expect(['heating', 'boiling']).toContain(view.kettle.state);
+    expect(run.events.map((e) => e.type)).toEqual(['heating']);
+    expect(mode.getCalibration().awayMs).toBe(16_188);
+  });
+
+  it('leaves the real pour to be seen, and timed from when the kettle left', () => {
+    const mode = fresh();
+    const run = player(mode, ninth);
+    run.to(at('17:17:00'));
+    const pours = run.events.filter((e) => e.type === 'pour');
+    expect(pours).toHaveLength(1);
+    // Between the last reading with the kettle there (17:15:26) and the first without (17:15:28).
+    expect(Math.abs(pours[0]!.time - at('17:15:27'))).toBeLessThanOrEqual(SECOND);
+    expect(pours[0]!.detail.step_c).toBeGreaterThan(20);
+    // The brew starts a pour's length after that: half the 16.2 s the kettle was last away.
+    expect(run.events.filter((e) => e.type === 'brew').map((e) => e.time)).toEqual([pours[0]!.time + 8094]);
+  });
+
+  it('is not the kettle coming back while it is away', () => {
+    const mode = fresh();
+    const run = player(mode, ninth);
+    run.to(at('17:17:00'));
+    const back = run.events.filter((e) => e.type === 'kettle_back');
+    expect(back).toHaveLength(1);
+    expect(Math.abs(back[0]!.time - at('17:15:50'))).toBeLessThanOrEqual(SECOND);
+    expect(run.events.filter((e) => e.type === 'kettle_lifted')).toEqual([]);
+    // Away 23 s, not 11: six tenths of 16.2 s and four tenths of 23.
+    const away = mode.getCalibration().awayMs!;
+    expect(away).toBeGreaterThan(18_500);
+    expect(away).toBeLessThan(19_300);
+    expect(mode.view(at('17:17:00'))).toMatchObject({ state: 'steeping', kettleAway: false });
+  });
+
+  it('takes the returned kettle\'s level from where it settles, not from a reading that caught it on the way in', () => {
+    // As recorded on 2026-12-05: 79.2 with the kettle away, then 53.8, then
+    // 45.1 and steady. Measured from 53.8, the kettle at 45.1 looked to have
+    // been lifted again, and stayed "away" for the rest of the brew.
+    const T0 = utc('12:00:00');
+    const mode = new CoffeeMode({ steepSeconds: 210 });
+    replay(mode, synth(T0, 60, () => 50));
+    mode.command(T0 + 60 * SECOND, 'pour');
+    const events = replay(mode, [
+      ...synth(T0 + 65 * SECOND, 10, () => 50),
+      ...synth(T0 + 80 * SECOND, 20, (t) => 85 - 0.3 * t),
+      { time: T0 + 105 * SECOND, value: 53.8 },
+      ...synth(T0 + 110 * SECOND, 60, () => 45.1),
+    ]);
+    expect(events.map((e) => e.type)).toEqual(['kettle_lifted', 'kettle_back']);
+    expect(events[1]!.time).toBe(T0 + 105 * SECOND);
+    expect(mode.view(T0 + 170 * SECOND).kettleAway).toBe(false);
+  });
+
+  it('is not the kettle being lifted while a brew is timed, and does not move its level', () => {
+    // Made up: a brew running, the kettle back on the stove at 44, one reading of 36.
+    const T0 = utc('12:00:00');
+    const mode = new CoffeeMode({ steepSeconds: 210 });
+    replay(mode, synth(T0, 60, () => 44));
+    mode.command(T0 + 60 * SECOND, 'pour');
+    const events = replay(mode, [
+      ...synth(T0 + 65 * SECOND, 20, () => 44),
+      { time: T0 + 90 * SECOND, value: 36 },
+      ...synth(T0 + 95 * SECOND, 30, () => 44),
+    ]);
+    expect(events).toEqual([]);
+    expect(mode.view(T0 + 125 * SECOND).kettleAway).toBe(false);
+    // Two in a row are a lift, timed from between the last reading with the kettle and the first without.
+    const lifted = replay(mode, synth(T0 + 130 * SECOND, 10, () => 60));
+    expect(lifted.map((e) => [e.type, e.time])).toEqual([['kettle_lifted', T0 + 127.5 * SECOND]]);
+    expect(mode.view(T0 + 140 * SECOND).kettleAway).toBe(true);
   });
 });

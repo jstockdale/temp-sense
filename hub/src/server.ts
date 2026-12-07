@@ -6,7 +6,7 @@ import type { ServerResponse } from 'node:http';
 import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import type { Ingest, SensorState } from './ingest.js';
-import type { CoffeeCycle, CoffeeView } from './modes/coffee.js';
+import type { CoffeeCycle, CoffeeView, CommandTarget } from './modes/coffee.js';
 import { MODES, type ModeManager, type SettingsPatch } from './modes/manager.js';
 import type { SensorSettings, Store } from './store.js';
 import type { DeviceControl, DeviceLink, DeviceSettingsPatch, Reading } from './types.js';
@@ -95,6 +95,22 @@ export function modeJson(view: CoffeeView | null): Record<string, unknown> | nul
     plateau_c: view.plateauC,
     cycle: cycleJson(view.cycle),
     last_cycle: view.lastCycle ? cycleJson(view.lastCycle) : null,
+    // The kettle by itself: it can be heating again while a brew is being timed, and then
+    // `state` above is the brew's. The estimates above (boil_eta_ms and so on) are the kettle's.
+    kettle: {
+      state: view.kettle.state,
+      since_ms: view.kettle.since,
+      heating_at_ms: view.kettle.heatingAt,
+      heating_estimated: view.kettle.heatingEstimated,
+      boil_at_ms: view.kettle.boilAt,
+      burner_off_at_ms: view.kettle.burnerOffAt,
+      // True when it was lit while a brew was being timed: lifting it starts no brew timer.
+      for_water: view.kettle.forWater,
+    },
+    // Every brew being timed, in the order poured. `state`, `since_ms` and `cycle` above are the first one's.
+    brews: view.brews.map((brew) => ({ id: brew.id, state: brew.state, since_ms: brew.since, cycle: cycleJson(brew.cycle) })),
+    // The last pour taken as hot water, while the command "brew_pour" can still make it a brew.
+    water_pour: view.waterPour ? { id: view.waterPour.id, at_ms: view.waterPour.at } : null,
   };
 }
 
@@ -341,11 +357,25 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const id = (request.params as { id: string }).id.toUpperCase();
     const sensor = ingest.sensor(id);
     if (!sensor) return reply.code(404).send({ error: `no sensor with id ${id}` });
-    const action = (request.body as { action?: unknown } | undefined)?.action;
-    if (action !== 'pour' && action !== 'pressed' && action !== 'done' && action !== 'reset') {
-      return reply.code(400).send({ error: 'action must be "pour", "pressed", "done" or "reset"' });
+    const body = (request.body ?? {}) as { action?: unknown; brew?: unknown; target?: unknown };
+    const action = body.action;
+    if (action !== 'pour' && action !== 'pressed' && action !== 'done' && action !== 'reset' && action !== 'brew_pour') {
+      return reply.code(400).send({ error: 'action must be "pour", "pressed", "done", "reset" or "brew_pour"' });
     }
-    if (!modes.command(id, action)) return reply.code(409).send({ error: 'this sensor has no mode switched on' });
+    // What it is done to, where there is more than one thing on the page: a
+    // brew by its id (mode.brews[].id, or mode.water_pour.id for "brew_pour"),
+    // or the kettle. Left out, it is the first brew, or for "reset" everything.
+    let target: CommandTarget | undefined;
+    if (body.brew !== undefined) {
+      if (typeof body.brew !== 'number' || !Number.isSafeInteger(body.brew)) {
+        return reply.code(400).send({ error: 'brew must be the id of a brew, a whole number' });
+      }
+      target = body.brew;
+    } else if (body.target !== undefined) {
+      if (body.target !== 'kettle') return reply.code(400).send({ error: 'target, if given, must be "kettle"' });
+      target = 'kettle';
+    }
+    if (!modes.command(id, action, target)) return reply.code(409).send({ error: 'this sensor has no mode switched on' });
     return full(sensor, now());
   });
 

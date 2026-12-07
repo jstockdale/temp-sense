@@ -16,6 +16,13 @@
 // The class is a state machine fed one reading at a time. It keeps no clock of
 // its own: every method is given the time, so replaying stored readings gives
 // the same result as having watched them live.
+//
+// Two things are followed side by side, because they are two things on the
+// counter: the kettle (idle, heating, boiling, off the heat) and the brews, a
+// list of pots of coffee each with its own timer. A pour ends the kettle's
+// part and starts a brew; from then on nothing the kettle does can end that
+// brew, only a person or its own time-out. So the kettle can go back on for
+// more hot water, or for a second pot, while the first is still being timed.
 
 export interface Sample {
   /** Milliseconds since the Unix epoch. */
@@ -63,7 +70,14 @@ export interface CoffeeCalibration {
 export const DEFAULT_COFFEE_CONFIG: CoffeeConfig = { steepSeconds: 210 };
 export const EMPTY_COFFEE_CALIBRATION: CoffeeCalibration = { plateauC: null, runs: 0 };
 
-export type CoffeeState = 'idle' | 'heating' | 'boiling' | 'resting' | 'pouring' | 'steeping' | 'press';
+/** What the kettle is doing. */
+export type KettleState = 'idle' | 'heating' | 'boiling' | 'resting';
+/** Where one brew has got to: the water going in, the timer running, the timer run out. */
+export type BrewState = 'pouring' | 'steeping' | 'press';
+export type CoffeeState = KettleState | BrewState;
+
+/** What may be named in a command: one brew by its id, or the kettle. */
+export type CommandTarget = number | 'kettle';
 
 /** The moments of one kettle-to-press cycle. Null where it has not happened (yet). */
 export interface CoffeeCycle {
@@ -90,12 +104,52 @@ export interface CoffeeCycle {
   endedAt: number | null;
 }
 
+/** One brew being timed. */
+export interface BrewView {
+  /** Names this brew in a command. It does not change while the brew is on the page. */
+  id: number;
+  state: BrewState;
+  /** When that state began. */
+  since: number;
+  /** Its moments, with those of the boil its water came from. */
+  cycle: CoffeeCycle;
+}
+
+export interface KettleView {
+  state: KettleState;
+  /** When that state began. */
+  since: number;
+  heatingAt: number | null;
+  heatingEstimated: boolean;
+  boilAt: number | null;
+  burnerOffAt: number | null;
+  /**
+   * True when this kettle was lit while a brew was still being timed. It is
+   * then taken to be for more hot water: lifting it starts no brew timer.
+   */
+  forWater: boolean;
+}
+
 export interface CoffeeView {
   mode: 'coffee';
+  /**
+   * The one state to show first: while any brew is being timed, that of the
+   * brew to be pressed soonest; otherwise the kettle's. `since` and `cycle`
+   * go with it.
+   */
   state: CoffeeState;
   /** When the current state began. */
   since: number;
   cycle: CoffeeCycle;
+  /** The kettle, whatever else is going on. The estimates further down are about it. */
+  kettle: KettleView;
+  /** The brews being timed, the one to be pressed soonest first. */
+  brews: BrewView[];
+  /**
+   * The last pour that was taken as hot water and started no timer, for as
+   * long as it can still be made a brew (command "brew_pour").
+   */
+  waterPour: { id: number; at: number } | null;
   /** Best estimate of when it will boil, while heating and once there is enough to go on. */
   boilEta: number | null;
   /**
@@ -297,6 +351,17 @@ const K = {
   relearnMinMs: 4 * MINUTE,
   /** After "press now", the cycle closes by itself after this long. */
   pressTimeoutMs: 10 * MINUTE,
+  /**
+   * A kettle that reads this far above the sensor's own temperature when the
+   * burner is lit has not started cold: it was boiled a few minutes ago.
+   * (Recorded: eleven cold starts stood between 3.7 below and 3.2 above the
+   * sensor; the one kettle relit four minutes after a pour stood 10.8 above.)
+   * It boils sooner than the kettle usually does, so it teaches nothing about
+   * the usual time and is not compared with it.
+   */
+  warmStartBy: 6,
+  /** A pour taken as hot water can be made a brew for this long afterwards. */
+  waterOfferMs: 10 * MINUTE,
   /** A kettle left off the heat and not poured is forgotten after this long. */
   restingTimeoutMs: 30 * MINUTE,
 } as const;
@@ -328,14 +393,75 @@ const emptyCycle = (): CoffeeCycle => ({
   heatingAt: null, heatingEstimated: false, boilAt: null, burnerOffAt: null, pourAt: null, brewAt: null, pourManual: false, pressAt: null, pressedAt: null, endedAt: null,
 });
 
+/** The line a finished cycle leaves in the history: a brew, or a boil that ended without one. */
+function cycleEvent(time: number, how: string, cycle: CoffeeCycle): ModeEvent {
+  return {
+    time,
+    type: 'cycle',
+    manual: false,
+    detail: {
+      how,
+      heating_at: cycle.heatingAt,
+      heating_estimated: cycle.heatingEstimated,
+      boil_at: cycle.boilAt,
+      burner_off_at: cycle.burnerOffAt,
+      pour_at: cycle.pourAt,
+      brew_at: cycle.brewAt,
+      pour_manual: cycle.pourManual,
+      press_at: cycle.pressAt,
+      pressed_at: cycle.pressedAt,
+    },
+  };
+}
+
+/** One pot of coffee being timed. */
+interface Brew {
+  /** The time of the pour it began with. Never changed, so a stored tap can be replayed onto the same brew. */
+  id: number;
+  state: BrewState;
+  since: number;
+  /** Its own moments, and those of the boil its water came from. */
+  cycle: CoffeeCycle;
+  /**
+   * How long its pour is given. Settled when the kettle is lifted: the
+   * kettle can be back on the stove before a longer pour is over, and what
+   * that return teaches is for the next pour, not for moving this one's
+   * press time while it is on the screen. Null for a timer started by hand.
+   */
+  pourFor: number | null;
+}
+
+/** A pour taken as hot water, kept for a while in case it was a brew after all. */
+interface WaterPour {
+  id: number;
+  at: number;
+  pourFor: number;
+  /** The boil it came from. */
+  cycle: CoffeeCycle;
+  until: number;
+}
+
 export class CoffeeMode {
   readonly id = 'coffee';
 
   private samples: Sample[] = [];
-  private state: CoffeeState = 'idle';
+  /** The kettle's state. The brews keep their own (see `brews`). */
+  private state: KettleState = 'idle';
   private since = 0;
+  /** The kettle's present round: lit, boil, burner off. Its pour fields stay empty; a pour starts a brew. */
   private cycle = emptyCycle();
   private lastCycle: CoffeeCycle | null = null;
+  /** The brews being timed. See due() for the order they are shown in. */
+  private brews: Brew[] = [];
+  private water: WaterPour | null = null;
+  /** When a brew last left the page (pressed, dismissed, cancelled or timed out). */
+  private lastBrewEndedAt: number | null = null;
+  /** This round of the kettle was lit while a brew was being timed: it is for more hot water. */
+  private forWater = false;
+  /** This round began with the kettle already warm (K.warmStartBy). */
+  private warm = false;
+  /** Idle or resting: only readings after this are looked at for a burner being lit. */
+  private watchFrom = 0;
 
   /** Unconfirmed heating: how many readings in a row have been back near the low point. */
   private fallenBack = 0;
@@ -344,16 +470,14 @@ export class CoffeeMode {
   /** Heating: whether it has been confirmed as a burner, and "burner lit" recorded. */
   private heatingConfirmed = false;
   /**
-   * Heating that began while resting or waiting to be pressed: where to go
+   * Heating that began while the kettle was resting off the heat: what to go
    * back to if it turns out not to be a burner.
    */
-  private resume: { state: 'resting' | 'press'; since: number; cycle: CoffeeCycle } | null = null;
+  private resume: { since: number; cycle: CoffeeCycle; forWater: boolean; warm: boolean } | null = null;
   private boilEta: number | null = null;
   private etaBasis: 'level' | 'time' | null = null;
   private levelPassed = false;
   private pace: 'quicker' | 'slower' | null = null;
-  /** Pouring: how long this pour is given, settled when the kettle was lifted. */
-  private pourFor: number | null = null;
   /** Heating: readings in a row that were near the boil level with the climb slowing. */
   private nearRun = 0;
   /** Heating: readings in a row on which the climb had slowed, wherever the level is. */
@@ -375,8 +499,13 @@ export class CoffeeMode {
   private fastRun = 0;
   /** The first reading after the sensor was silent for a while: when, its value, and the resting level to compare it with. */
   private woke: { at: number; first: number; base: number | null } | null = null;
-  /** True from a pour being seen until the kettle's return has been timed, once per pour. */
-  private timingAway = false;
+  /**
+   * When the kettle was lifted for a pour that started a brew, until its
+   * return has been timed, once per pour. (A pour of hot water is not timed.
+   * On the one recorded the kettle was not topped up afterwards and was back
+   * in 11 s; after the brew's pour the same morning it was away 35 s.)
+   */
+  private awayFrom: number | null = null;
   /** Set while heating if the climb was already under way when the sensor came on. */
   private late: { wokeAt: number; base: number } | null = null;
   /** Boiling: readings taken on the plateau. */
@@ -387,6 +516,10 @@ export class CoffeeMode {
   private home: number[] = [];
   /** While the kettle is off the burner: the level it left, and the readings since. */
   private away: { homeLevel: number; values: number[] } | null = null;
+  /** A first reading far from the kettle's level, waiting for the next to say whether it has been lifted. */
+  private liftSeen: { at: number; value: number; within: number } | null = null;
+  /** With the kettle away: a first reading that looks like the kettle, waiting for the next to say whether it is back. */
+  private backSeen: { at: number; value: number } | null = null;
 
   private calibrationChanged = false;
 
@@ -427,7 +560,8 @@ export class CoffeeMode {
       // read now: what it read before a short silence, or else the sensor's
       // own temperature, which a kettle left alone settles to within a few
       // tenths of a degree (a night of readings: -0.3 to +0.2 degC apart).
-      const recentlyIdle = previous !== undefined && this.state === 'idle' && sample.time - previous.time < 30 * MINUTE && this.home.length > 0;
+      const recentlyIdle =
+        previous !== undefined && this.state === 'idle' && this.brews.length === 0 && sample.time - previous.time < 30 * MINUTE && this.home.length > 0;
       this.woke = { at: sample.time, first: sample.value, base: recentlyIdle ? median(this.home) : (sample.ambient ?? null) };
     }
     this.samples.push(sample);
@@ -435,9 +569,15 @@ export class CoffeeMode {
     while (this.samples.length > 0 && this.samples[0]!.time < cutoff) this.samples.shift();
 
     switch (this.state) {
-      case 'idle':
-        this.watchForHeating(sample, events);
+      case 'idle': {
+        // With a brew being timed, or the kettle still away after a pour, the
+        // kettle is followed as it leaves and comes back: a reading taken
+        // with it away is of the grate, not of a kettle being heated.
+        const followed = this.followed();
+        if (followed && this.watchForLift(sample, events, false)) break;
+        this.watchForHeating(sample, events, !followed);
         break;
+      }
       case 'heating':
         // A lift only means a pour once the heating is known to be real.
         if (!(this.heatingConfirmed && this.watchForLift(sample, events, true))) this.whileHeating(sample, events);
@@ -446,68 +586,131 @@ export class CoffeeMode {
         if (!this.watchForLift(sample, events, true)) this.whileBoiling(sample, events);
         break;
       case 'resting':
-        if (!this.watchForLift(sample, events, true)) this.watchForHeating(sample, events);
-        break;
-      case 'pouring':
-      case 'steeping':
-        this.watchForLift(sample, events, false);
-        break;
-      case 'press':
-        // The kettle may be going on again for the next round before anyone
-        // has said "done" to this one.
-        if (!this.watchForLift(sample, events, false)) this.watchForHeating(sample, events);
+        if (!this.watchForLift(sample, events, true)) this.watchForHeating(sample, events, true);
         break;
     }
     return events;
   }
 
-  /** Lets time pass with no reading: the steep timer running out, and timeouts. */
+  /** Lets time pass with no reading: the steep timers running out, and timeouts. */
   advance(now: number): ModeEvent[] {
     const events: ModeEvent[] = [];
-    if (this.state === 'pouring' && this.cycle.pourAt !== null && now >= this.cycle.pourAt + this.pourLength()) {
-      // The water is in: the brew begins.
-      this.cycle.brewAt = this.cycle.pourAt + this.pourLength();
-      this.enter('steeping', this.cycle.brewAt);
-      events.push({ time: this.cycle.brewAt, type: 'brew', manual: false, detail: {} });
+    for (const brew of [...this.brews]) {
+      if (brew.state === 'pouring' && now >= this.brewStart(brew)) {
+        // The water is in: the brew begins.
+        brew.cycle.brewAt = this.brewStart(brew);
+        brew.state = 'steeping';
+        brew.since = brew.cycle.brewAt;
+        events.push({ time: brew.cycle.brewAt, type: 'brew', manual: false, detail: {} });
+      }
+      if (brew.state === 'steeping' && now >= this.pressAt(brew)) {
+        brew.cycle.pressAt = this.pressAt(brew);
+        brew.state = 'press';
+        brew.since = brew.cycle.pressAt;
+        events.push({ time: brew.cycle.pressAt, type: 'press_due', manual: false, detail: {} });
+      }
+      if (brew.state === 'press' && now >= brew.cycle.pressAt! + K.pressTimeoutMs) {
+        this.closeBrew(brew, brew.cycle.pressAt! + K.pressTimeoutMs, 'timeout', events);
+      }
     }
-    if (this.state === 'steeping' && this.pressAt() !== null && now >= this.pressAt()!) {
-      this.cycle.pressAt = this.pressAt();
-      this.enter('press', this.cycle.pressAt!);
-      events.push({ time: this.cycle.pressAt!, type: 'press_due', manual: false, detail: {} });
-    }
-    if (this.state === 'press' && now >= this.cycle.pressAt! + K.pressTimeoutMs) {
-      this.finish(this.cycle.pressAt! + K.pressTimeoutMs, 'timeout', events);
-    }
+    if (this.water && now >= this.water.until) this.closeWater(this.water.until, events);
     if (this.state === 'resting' && now >= this.since + K.restingTimeoutMs) {
-      this.finish(this.since + K.restingTimeoutMs, 'not_poured', events);
+      const time = this.since + K.restingTimeoutMs;
+      this.cycle.endedAt = time;
+      events.push(cycleEvent(time, 'not_poured', this.cycle));
+      this.lastCycle = this.cycle;
+      this.kettleIdle(time);
     }
     return events;
   }
 
-  /** Something a person did on the page. Unknown actions are ignored. */
-  command(now: number, action: string): ModeEvent[] {
+  /**
+   * Something a person did on the page. Unknown actions are ignored.
+   *
+   * `target` says what it was done to: a brew, by its id, or the kettle.
+   * Left out, it means what it meant when there was only ever one thing on
+   * the page: the brew to be pressed soonest, or with "reset" everything.
+   */
+  command(now: number, action: string, target?: CommandTarget): ModeEvent[] {
     const events = this.advance(now);
-    if (action === 'pour') {
-      // "I have poured": start, or restart, the brew timer from now.
-      this.cycle.pourAt = now;
-      this.cycle.brewAt = now;
-      this.cycle.pourManual = true;
-      this.cycle.pressAt = null;
-      this.enter('steeping', now);
-      events.push({ time: now, type: 'pour', manual: true, detail: {} });
-    } else if (action === 'pressed' && (this.state === 'pouring' || this.state === 'steeping' || this.state === 'press')) {
+
+    if (action === 'brew_pour') {
+      // "That pour was a brew": time it from when the kettle was seen to be lifted.
+      const water = this.water;
+      if (!water || (typeof target === 'number' && target !== water.id)) return events;
+      this.water = null;
+      this.addBrew({
+        id: water.id,
+        state: 'pouring',
+        since: water.at,
+        cycle: { ...water.cycle, pourAt: water.at, pourManual: false },
+        pourFor: water.pourFor,
+      });
+      events.push({ time: now, type: 'brew_claimed', manual: true, detail: { pour_at: water.at } });
+      // The pour may be over by now, and even the whole brew.
+      events.push(...this.advance(now));
+      return events;
+    }
+
+    const named = typeof target === 'number' ? this.brews.find((brew) => brew.id === target) : undefined;
+    // A brew that has gone since the button was drawn: nothing to do it to.
+    if (typeof target === 'number' && !named) return events;
+    const brew = target === 'kettle' ? undefined : (named ?? this.due()[0]);
+    const mark: ModeEvent['detail'] = named ? { brew: named.id } : {};
+
+    if (action === 'pour' && target !== 'kettle') {
+      // "I have poured": start, or restart, a brew timer from now.
+      if (brew) {
+        brew.cycle.pourAt = now;
+        brew.cycle.brewAt = now;
+        brew.cycle.pourManual = true;
+        brew.cycle.pressAt = null;
+        brew.pourFor = null;
+        brew.state = 'steeping';
+        brew.since = now;
+      } else {
+        // No brew yet: this is the kettle's water, poured without the sensor seeing it.
+        this.addBrew({
+          id: now,
+          state: 'steeping',
+          since: now,
+          cycle: { ...this.cycle, pourAt: now, brewAt: now, pourManual: true, pressAt: null },
+          pourFor: null,
+        });
+        this.kettleIdle(now);
+      }
+      events.push({ time: now, type: 'pour', manual: true, detail: mark });
+    } else if (action === 'pressed' && brew) {
       // "I am pressing it now": the real brew time is from the pour to this.
-      this.cycle.pressedAt = now;
-      events.push({ time: now, type: 'pressed', manual: true, detail: {} });
-      this.finish(now, 'pressed', events);
-    } else if (action === 'done' && (this.state === 'pouring' || this.state === 'steeping' || this.state === 'press')) {
+      brew.cycle.pressedAt = now;
+      events.push({ time: now, type: 'pressed', manual: true, detail: mark });
+      this.closeBrew(brew, now, 'pressed', events);
+    } else if (action === 'done' && brew) {
       // Put away without saying when it was pressed.
-      events.push({ time: now, type: 'dismissed', manual: true, detail: {} });
-      this.finish(now, 'done', events);
-    } else if (action === 'reset' && this.state !== 'idle') {
-      events.push({ time: now, type: 'reset', manual: true, detail: { from: this.state } });
-      this.cycle = emptyCycle();
-      this.enter('idle', now);
+      events.push({ time: now, type: 'dismissed', manual: true, detail: mark });
+      this.closeBrew(brew, now, 'done', events);
+    } else if (action === 'reset') {
+      if (named) {
+        // "Cancel" on one brew: it was not a brew, and is not listed as one.
+        events.push({ time: now, type: 'reset', manual: true, detail: { from: named.state, brew: named.id } });
+        this.dropBrew(named, now);
+      } else if (target === 'kettle') {
+        // "Not heating", or "Cancel" on a kettle off the heat: the brews are left alone.
+        if (this.state !== 'idle') {
+          events.push({ time: now, type: 'reset', manual: true, detail: { from: this.state, target: 'kettle' } });
+          this.kettleIdle(now);
+        }
+      } else if (this.state !== 'idle' || this.brews.length > 0) {
+        events.push({ time: now, type: 'reset', manual: true, detail: { from: this.due()[0]?.state ?? this.state } });
+        this.brews = [];
+        this.water = null;
+        this.lastBrewEndedAt = now;
+        this.home = [];
+        this.away = null;
+        this.backSeen = null;
+        this.awayFrom = null;
+        this.kettleIdle(now);
+      }
     }
     return events;
   }
@@ -521,11 +724,29 @@ export class CoffeeMode {
     if (byLevel && plateau !== null && latest && plateau > this.baseC && !levelPassed) {
       progress = Math.min(1, Math.max(0, (latest.value - this.baseC) / (plateau - this.baseC)));
     }
+    const brews: BrewView[] = this.due().map((brew) => ({
+      id: brew.id,
+      state: brew.state,
+      since: brew.since,
+      cycle: { ...brew.cycle, pressAt: this.pressAt(brew) },
+    }));
+    const first = brews[0];
     return {
       mode: 'coffee',
-      state: this.state,
-      since: this.since,
-      cycle: { ...this.cycle, pressAt: this.pressAt() },
+      state: first ? first.state : this.state,
+      since: first ? first.since : this.since,
+      cycle: first ? first.cycle : { ...this.cycle },
+      kettle: {
+        state: this.state,
+        since: this.since,
+        heatingAt: this.cycle.heatingAt,
+        heatingEstimated: this.cycle.heatingEstimated,
+        boilAt: this.cycle.boilAt,
+        burnerOffAt: this.cycle.burnerOffAt,
+        forWater: this.state !== 'idle' && this.forWater,
+      },
+      brews,
+      waterPour: this.water ? { id: this.water.id, at: this.water.at } : null,
       boilEta: this.state === 'heating' && this.boilEta !== null ? Math.max(this.boilEta, now) : null,
       etaBasis: this.state === 'heating' && this.boilEta !== null ? this.etaBasis : null,
       tooFast: this.state === 'heating' && this.tooFast,
@@ -542,12 +763,15 @@ export class CoffeeMode {
     };
   }
 
-  // ---------------------------------------------------------- detection
+  // ------------------------------------------------------------- brews
 
-  private pressAt(): number | null {
-    // While the pour is still going on, the brew is due to start when it ends.
-    const brewAt = this.cycle.brewAt ?? (this.cycle.pourAt === null ? null : this.cycle.pourAt + this.pourLength());
-    return brewAt === null ? null : brewAt + this.config.steepSeconds * SECOND;
+  /** When a brew's timer starts, or started: when its pour is over. */
+  private brewStart(brew: Brew): number {
+    return brew.cycle.brewAt ?? brew.cycle.pourAt! + (brew.pourFor ?? this.pourMs());
+  }
+
+  private pressAt(brew: Brew): number {
+    return this.brewStart(brew) + this.config.steepSeconds * SECOND;
   }
 
   /**
@@ -563,62 +787,86 @@ export class CoffeeMode {
   }
 
   /**
-   * How long this pour is given. Settled when the kettle is lifted: the
-   * kettle can be back on the stove before a longer pour is over, and what
-   * that return teaches is for the next pour, not for moving this one's
-   * press time while it is on the screen.
+   * The brews with the one to be pressed soonest first. That is the order
+   * they were poured in, unless the timer of an earlier one was restarted.
    */
-  private pourLength(): number {
-    return this.pourFor ?? this.pourMs();
+  private due(): Brew[] {
+    return [...this.brews].sort((a, b) => this.pressAt(a) - this.pressAt(b) || a.id - b.id);
   }
 
-  private enter(state: CoffeeState, time: number): void {
-    this.state = state;
-    this.since = time;
-    this.fallenBack = 0;
-    this.offCandidate = null;
-    if (state === 'idle') {
+  private addBrew(brew: Brew): void {
+    // Two brews are never begun in the same millisecond, but an id must be the only one of its kind.
+    while (this.brews.some((other) => other.id === brew.id)) brew.id += 1;
+    this.brews.push(brew);
+  }
+
+  /** Records a brew as finished, remembers it as the last one, and takes it off the page. */
+  private closeBrew(brew: Brew, time: number, how: string, events: ModeEvent[]): void {
+    brew.cycle.endedAt = time;
+    brew.cycle.pressAt = this.pressAt(brew);
+    events.push(cycleEvent(time, how, brew.cycle));
+    this.lastCycle = brew.cycle;
+    this.dropBrew(brew, time);
+  }
+
+  private dropBrew(brew: Brew, time: number): void {
+    this.brews = this.brews.filter((other) => other !== brew);
+    this.lastBrewEndedAt = time;
+    // With nothing left to time and the kettle idle, the kettle is no longer followed.
+    if (this.brews.length === 0 && this.state === 'idle') {
       this.home = [];
       this.away = null;
+      this.backSeen = null;
+      this.awayFrom = null;
+    }
+  }
+
+  /** A pour that stayed hot water: listed as a boil with no brew. */
+  private closeWater(time: number, events: ModeEvent[]): void {
+    const water = this.water;
+    if (!water) return;
+    this.water = null;
+    events.push(cycleEvent(time, 'water', { ...water.cycle, pourAt: water.at, endedAt: time }));
+  }
+
+  // ------------------------------------------------------------ kettle
+
+  /** True while the kettle is watched for leaving and coming back although it is idle. */
+  private followed(): boolean {
+    return this.brews.length > 0 || this.away !== null;
+  }
+
+  private enter(state: KettleState, time: number): void {
+    this.state = state;
+    this.since = time;
+    this.watchFrom = time;
+    this.fallenBack = 0;
+    this.offCandidate = null;
+    this.liftSeen = null;
+    if (state === 'idle') {
+      if (!this.followed()) {
+        this.home = [];
+        this.away = null;
+        this.backSeen = null;
+        this.awayFrom = null;
+      }
+      this.forWater = false;
+      this.warm = false;
       this.boilEta = null;
       this.etaBasis = null;
       this.levelPassed = false;
       this.pace = null;
-      this.pourFor = null;
       this.tooFast = false;
       this.fastRun = 0;
       this.comingToBoil = false;
     }
   }
 
-  private finish(time: number, how: string, events: ModeEvent[]): void {
-    this.closeCycle(time, how, events);
+  /** Ends the kettle's present round, whatever it had got to. The brews are not touched. */
+  private kettleIdle(time: number): void {
     this.cycle = emptyCycle();
+    this.resume = null;
     this.enter('idle', time);
-  }
-
-  /** Records the current cycle as finished and remembers it as the last one. */
-  private closeCycle(time: number, how: string, events: ModeEvent[]): void {
-    this.cycle.endedAt = time;
-    this.cycle.pressAt = this.pressAt();
-    events.push({
-      time,
-      type: 'cycle',
-      manual: false,
-      detail: {
-        how,
-        heating_at: this.cycle.heatingAt,
-        heating_estimated: this.cycle.heatingEstimated,
-        boil_at: this.cycle.boilAt,
-        burner_off_at: this.cycle.burnerOffAt,
-        pour_at: this.cycle.pourAt,
-        brew_at: this.cycle.brewAt,
-        pour_manual: this.cycle.pourManual,
-        press_at: this.cycle.pressAt,
-        pressed_at: this.cycle.pressedAt,
-      },
-    });
-    this.lastCycle = this.cycle;
   }
 
   private lastWindow(ms: number, now: number): Sample[] {
@@ -633,15 +881,19 @@ export class CoffeeMode {
     return fit ? fit.slope * MINUTE : null;
   }
 
-  /** Idle or resting: is a burner being lit under the kettle? */
-  private watchForHeating(sample: Sample, events: ModeEvent[]): void {
-    if (this.state !== 'press') this.noteHome(sample.value);
+  /**
+   * Idle or resting: is a burner being lit under the kettle? `note` is false
+   * where the reading has already been counted as one of the kettle in place.
+   */
+  private watchForHeating(sample: Sample, events: ModeEvent[], note: boolean): void {
+    if (note) this.noteHome(sample.value);
     // The low point of the last three minutes, taking three readings at a
     // time so one noisy reading cannot set it. Only readings from the present
-    // state count: straight after the burner goes off, the last three minutes
-    // still hold the climb to the boil, and that climb must not be found a
-    // second time.
-    const from = Math.max(sample.time - 3 * MINUTE, this.since);
+    // state count, and only those since the kettle was last put back:
+    // straight after the burner goes off, the last three minutes still hold
+    // the climb to the boil, and that climb must not be found a second time;
+    // and readings taken with the kettle away are of the grate.
+    const from = Math.max(sample.time - 3 * MINUTE, this.watchFrom);
     const recent = this.samples.filter((s) => s.time > from);
     if (recent.length < 6) return;
     let low = Infinity;
@@ -661,10 +913,12 @@ export class CoffeeMode {
     if (!climb || climb.slope * MINUTE < K.quickSlope) return;
 
     this.resume =
-      this.state === 'resting' || this.state === 'press'
-        ? { state: this.state, since: this.since, cycle: { ...this.cycle } }
-        : null;
+      this.state === 'resting' ? { since: this.since, cycle: { ...this.cycle }, forWater: this.forWater, warm: this.warm } : null;
     this.cycle = emptyCycle();
+    // Lit while a brew was being timed (or one that was put away since the
+    // burner was lit): this is for more hot water, and lifting it will not
+    // start a brew timer by itself.
+    this.forWater = this.brews.length > 0 || (this.lastBrewEndedAt !== null && this.lastBrewEndedAt >= start);
     // Was the burner already lit when the sensor came on? Then the first
     // reading it took stood well above where a cold kettle reads, and there
     // has been no time for it to get there since. The start of the climb is
@@ -695,6 +949,7 @@ export class CoffeeMode {
     this.cycle.heatingAt = this.late ? this.late.wokeAt : start;
     this.cycle.heatingEstimated = this.late !== null;
     this.baseC = this.late ? this.late.base : low;
+    this.warm = sample.ambient !== undefined && this.baseC - sample.ambient >= K.warmStartBy;
     this.heatingConfirmed = false;
     this.plateau = [];
     this.enter('heating', start);
@@ -725,7 +980,9 @@ export class CoffeeMode {
         this.resume = null;
         this.cycle = resume ? resume.cycle : emptyCycle();
         if (resume) {
-          this.enter(resume.state, resume.since);
+          this.enter('resting', resume.since);
+          this.forWater = resume.forWater;
+          this.warm = resume.warm;
           this.home = [sample.value];
         } else {
           this.enter('idle', sample.time);
@@ -761,13 +1018,6 @@ export class CoffeeMode {
         const stillClimbing = this.slopePerMinute(90 * SECOND, sample.time);
         if (rise < K.confirmRise || stillClimbing === null || stillClimbing < K.confirmSlope) return cancel();
         this.heatingConfirmed = true;
-        if (this.resume?.state === 'press') {
-          // The round that was waiting to be pressed is over: close it.
-          const next = this.cycle;
-          this.cycle = this.resume.cycle;
-          this.closeCycle(start, 'next_started', events);
-          this.cycle = next;
-        }
         this.resume = null;
         if (this.late) {
           // Follow the climb seen so far back down to the resting level. In
@@ -798,7 +1048,9 @@ export class CoffeeMode {
     // through the whole climb ran a minute behind it.
     const lately = fitLine(this.samples.filter((s) => s.time >= Math.max(start + 15 * SECOND, sample.time - K.etaWindowMs)));
     const plateau = this.calibration.plateauC;
-    const usualMs = this.calibration.boilMs ?? null;
+    // A kettle relit while still warm boils sooner than it usually does: its
+    // usual time says nothing about this run.
+    const usualMs = this.warm ? null : (this.calibration.boilMs ?? null);
     this.boilEta = null;
     this.etaBasis = null;
     this.levelPassed = false;
@@ -1011,8 +1263,18 @@ export class CoffeeMode {
   }
 
   /**
-   * The kettle leaving or coming back. Returns true if this reading was taken
-   * with the kettle away, so the caller should not treat it as a kettle reading.
+   * The kettle leaving or coming back. Returns true if this reading was not
+   * one of the kettle in its place (it was away, or something was in the
+   * way), so the caller should not treat it as a kettle reading.
+   *
+   * Neither is taken from one reading. Something crossing in front of the
+   * sensor (a hand reaching for the stove) gives a single reading far from
+   * the kettle's, about once a run: recorded 36.7 between 43.8 and 44.1,
+   * 44.2 between 52.5 and 52.4, and 35.3 between 48.5 and 50.5, which, while
+   * the kettle was heating, was taken for the pour and started the brew
+   * timer. So the kettle has left, or is back, when the next reading says so
+   * too. A real lift lasts ten seconds or more (recorded: 11 to 41 s away),
+   * so it is still seen, one reading later, and is timed from the first.
    */
   private watchForLift(sample: Sample, events: ModeEvent[], firstLiftIsPour: boolean): boolean {
     if (this.away) {
@@ -1023,18 +1285,32 @@ export class CoffeeMode {
       const halfway = this.away.homeLevel + jump / 2;
       const back = jump > 0 ? sample.value < halfway : sample.value > halfway;
       if (!back) {
+        // (If the reading before this looked like the kettle, it was something passing.)
+        this.backSeen = null;
         this.away.values.push(sample.value);
         return true;
       }
-      this.away = null;
+      if (this.backSeen === null) {
+        this.backSeen = { at: sample.time, value: sample.value };
+        return true;
+      }
+      const backAt = this.backSeen.at;
+      // Its level is taken from this reading, not the one before: that one
+      // can catch the kettle on its way in (recorded: 79.2 with it away, then
+      // 53.8, then 45.1 and steady; measured from 53.8 the kettle then looked
+      // to have been lifted again).
       this.home = [sample.value];
-      events.push({ time: sample.time, type: 'kettle_back', manual: false, detail: {} });
-      if (this.timingAway && this.cycle.pourAt !== null) {
+      this.backSeen = null;
+      this.away = null;
+      this.backSeen = null;
+      this.watchFrom = backAt;
+      events.push({ time: backAt, type: 'kettle_back', manual: false, detail: {} });
+      if (this.awayFrom !== null) {
         // The first time back after the pour: how long this household's
         // pour-and-refill takes. Not if it stayed away for minutes (left in
         // the sink), which says nothing about the pour.
-        this.timingAway = false;
-        const away = sample.time - this.cycle.pourAt;
+        const away = backAt - this.awayFrom;
+        this.awayFrom = null;
         if (away > 0 && away <= K.awayLongestMs) {
           const known = this.calibration.awayMs ?? null;
           this.calibration = { ...this.calibration, awayMs: Math.round(known === null ? away : known * 0.6 + away * 0.4) };
@@ -1044,37 +1320,65 @@ export class CoffeeMode {
       return false;
     }
     if (this.home.length === 0) {
+      this.liftSeen = null;
       if (!firstLiftIsPour) this.noteHome(sample.value);
       return false;
     }
     const homeLevel = median(this.home);
-    if (Math.abs(sample.value - homeLevel) < K.liftStep) {
+    const step = sample.value - homeLevel;
+    if (Math.abs(step) < K.liftStep) {
+      // (Whatever the reading before this was, the kettle is where it was.)
+      this.liftSeen = null;
       if (!firstLiftIsPour) this.noteHome(sample.value);
       return false;
     }
 
-    // Lifted somewhere between the previous reading and this one: take the middle.
-    const previous = this.samples[this.samples.length - 2];
-    const liftedAt = previous ? Math.round((previous.time + sample.time) / 2) : sample.time;
-    this.away = { homeLevel, values: [sample.value] };
+    const seen = this.liftSeen;
+    if (seen === null || Math.sign(seen.value - homeLevel) !== Math.sign(step)) {
+      // The first reading away from the kettle's level. If it has been
+      // lifted, that was somewhere between the previous reading and this
+      // one: take the middle.
+      const previous = this.samples[this.samples.length - 2];
+      this.liftSeen = {
+        at: previous ? Math.round((previous.time + sample.time) / 2) : sample.time,
+        value: sample.value,
+        within: previous ? round((sample.time - previous.time) / 2000) : 0,
+      };
+      return true;
+    }
+
+    // A second reading away from it, on the same side: the kettle has been lifted.
+    this.liftSeen = null;
+    const liftedAt = seen.at;
+    this.away = { homeLevel, values: [seen.value, sample.value] };
     if (!firstLiftIsPour) {
       events.push({ time: liftedAt, type: 'kettle_lifted', manual: false, detail: {} });
       return true;
     }
     if (this.state === 'boiling' && this.plateau.length >= 3) this.learnPlateau(this.taught());
-    this.cycle.pourAt = liftedAt;
-    this.cycle.pourManual = false;
-    this.pourFor = this.pourMs();
-    this.timingAway = true;
-    events.push({
-      time: liftedAt,
-      type: 'pour',
-      manual: false,
-      detail: { step_c: round(sample.value - homeLevel), within_s: previous ? round((sample.time - previous.time) / 2000) : 0 },
-    });
-    // The kettle has been lifted: the pour has begun. The brew timer starts
-    // when it ends (advance), not now, or it would run a pour's length early.
-    this.enter('pouring', liftedAt);
+    const detail = { step_c: round(seen.value - homeLevel), within_s: seen.within };
+    // An earlier pour of hot water can no longer be made a brew: this is the pour that counts now.
+    this.closeWater(liftedAt, events);
+    if (this.forWater) {
+      // More hot water: no timer, but it is kept for a while in case it was a second brew.
+      this.water = { id: liftedAt, at: liftedAt, pourFor: this.pourMs(), cycle: { ...this.cycle }, until: liftedAt + K.waterOfferMs };
+      this.awayFrom = null;
+      events.push({ time: liftedAt, type: 'pour', manual: false, detail: { ...detail, water: true } });
+    } else {
+      // The kettle has been lifted: the pour has begun. The brew timer starts
+      // when it ends (advance), not now, or it would run a pour's length early.
+      this.addBrew({
+        id: liftedAt,
+        state: 'pouring',
+        since: liftedAt,
+        cycle: { ...this.cycle, pourAt: liftedAt, pourManual: false },
+        pourFor: this.pourMs(),
+      });
+      this.awayFrom = liftedAt;
+      events.push({ time: liftedAt, type: 'pour', manual: false, detail });
+    }
+    // The kettle's round ends with its pour. It stays followed until it is back on the stove.
+    this.kettleIdle(liftedAt);
     return true;
   }
 
@@ -1089,9 +1393,10 @@ export class CoffeeMode {
     const lit = this.cycle.heatingAt ?? 0;
     const boiled = this.cycle.boilAt ?? 0;
     const climbMs = boiled - lit;
-    // A full-length climb: a kettle of water coming to the boil. A frying
-    // pan reached its "plateau" two minutes after the burner was lit.
-    const full = climbMs >= K.relearnMinMs;
+    // A full-length climb from cold: a kettle of water coming to the boil. A
+    // frying pan reached its "plateau" two minutes after the burner was lit,
+    // and a kettle relit while still warm gets there sooner than it usually does.
+    const full = climbMs >= K.relearnMinMs && !this.warm;
     const far = known !== null && level !== null && Math.abs(level - known) > K.plateauTolerance;
     const mix = (old: number | null | undefined, now: number): number => (old == null ? now : old * 0.6 + now * 0.4);
     // How long it took and how fast it climbed are only learned from full-length climbs.

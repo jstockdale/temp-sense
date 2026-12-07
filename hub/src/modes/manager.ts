@@ -17,6 +17,7 @@ import {
   type CoffeeCalibration,
   type CoffeeConfig,
   type CoffeeView,
+  type CommandTarget,
   type ModeEvent,
 } from './coffee.js';
 
@@ -44,7 +45,15 @@ export interface SettingsPatch {
 }
 
 /** Which manual events replay as which command. */
-const COMMAND_OF_EVENT: Record<string, string> = { pour: 'pour', pressed: 'pressed', dismissed: 'done', reset: 'reset' };
+const COMMAND_OF_EVENT: Record<string, string> = {
+  pour: 'pour', pressed: 'pressed', dismissed: 'done', reset: 'reset', brew_claimed: 'brew_pour',
+};
+
+/** What a stored tap was done to: the brew or the kettle it named, if it named one. */
+function targetOf(event: StoredEvent): CommandTarget | undefined {
+  if (typeof event.detail.brew === 'number') return event.detail.brew;
+  return event.detail.target === 'kettle' ? 'kettle' : undefined;
+}
 
 const REPLAY_MS = 6 * 60 * 60 * 1000;
 
@@ -140,11 +149,15 @@ export class ModeManager extends EventEmitter<{ change: [sensorId: string] }> {
     return settings;
   }
 
-  /** A button pressed on the page. Returns false if the sensor has no mode running. */
-  command(sensorId: string, action: string): boolean {
+  /**
+   * A button pressed on the page, and what it was pressed on where the page
+   * says (one brew of several, or the kettle). Returns false if the sensor
+   * has no mode running.
+   */
+  command(sensorId: string, action: string, target?: CommandTarget): boolean {
     const running = this.running.get(sensorId);
     if (!running) return false;
-    this.record(sensorId, running, running.engine.command(this.now(), action), this.now());
+    this.record(sensorId, running, running.engine.command(this.now(), action, target), this.now());
     this.emit('change', sensorId);
     return true;
   }
@@ -167,12 +180,12 @@ export class ModeManager extends EventEmitter<{ change: [sensorId: string] }> {
 
     const now = this.now();
     const from = now - REPLAY_MS;
-    type Step = { time: number; reading?: Reading; command?: string };
+    type Step = { time: number; reading?: Reading; command?: string; target?: CommandTarget };
     const steps: Step[] = [];
     for (const reading of this.store.readings(sensorId, from, now + 1)) steps.push({ time: reading.time, reading });
     for (const event of this.store.events(sensorId, from, now + 1, 'manual')) {
       const command = COMMAND_OF_EVENT[event.type];
-      if (command) steps.push({ time: event.time, command });
+      if (command) steps.push({ time: event.time, command, target: targetOf(event) });
     }
     steps.sort((a, b) => a.time - b.time);
 
@@ -181,7 +194,7 @@ export class ModeManager extends EventEmitter<{ change: [sensorId: string] }> {
       const before = engine.getCalibration();
       const events = step.reading
         ? engine.push({ time: step.reading.time, value: step.reading.objectC, ambient: step.reading.ambientC })
-        : engine.command(step.time, step.command!);
+        : engine.command(step.time, step.command!, step.target);
       detected.push(...events.filter((event) => !event.manual));
       this.keepCalibration(sensorId, running, before, step.time);
     }

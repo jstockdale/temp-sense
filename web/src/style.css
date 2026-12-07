@@ -579,6 +579,60 @@ th {
 .mp-actions .button-quiet {
   margin-left: auto;
 }
+/* Whatever else is going on beside the main thing (a second brew, the kettle
+   back on the heat, a pour that started no timer): a line each, with its own
+   buttons. */
+.mp-extras {
+  display: grid;
+}
+.mp-extras[hidden] {
+  display: none;
+}
+.mp-extra {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 12px 0;
+  border-top: 1px solid var(--grid);
+}
+.mp-extra:last-child {
+  padding-bottom: 0;
+}
+.mp-extra-words {
+  display: grid;
+  gap: 2px;
+  min-width: min(100%, 220px);
+  flex: 1;
+}
+.mp-extra-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.mp-extra-text {
+  font-size: 18px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.mp-extra-sub {
+  font-size: 13px;
+  color: var(--text-2);
+}
+.mp-extra-sub[hidden] {
+  display: none;
+}
+/* One that wants seeing to now is marked by a bar as well as by its words. */
+.mp-extra[data-attention='true'] {
+  border-left: 4px solid var(--warning);
+  padding-left: 12px;
+}
+.mp-extra-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 /* "Press now" is the one moment a panel asks for attention, so it inverts:
    ink becomes the background and paper the text. Swapping the colour roles
    here lets everything inside (steps, buttons, notes) follow without rules of
@@ -627,6 +681,12 @@ th {
 }
 .mode-panel-card .mp-figure-value {
   font-size: 40px;
+}
+.mode-panel-card .mp-extra {
+  padding: 8px 0;
+}
+.mode-panel-card .mp-extra-text {
+  font-size: 15px;
 }
 .sensor-card-temps {
   display: flex;
@@ -733,6 +793,29 @@ body.focus-mode .page {
 }
 .mode-panel-focus .mp-actions .button-quiet {
   margin-left: 0;
+}
+.mode-panel-focus .mp-extras {
+  width: min(92vw, 760px);
+  text-align: left;
+}
+.mode-panel-focus .mp-extra-title,
+.mode-panel-focus .mp-extra-sub {
+  font-size: clamp(14px, 2vw, 18px);
+}
+.mode-panel-focus .mp-extra-text {
+  font-size: clamp(20px, 3.4vw, 32px);
+}
+/* With more than one thing to show, the big number gives up some of its
+   height so that the lines under it stay on the screen. */
+.mode-panel-focus:has(.mp-extra) {
+  gap: 14px;
+  padding-block: 16px;
+}
+.mode-panel-focus:has(.mp-extra) .mp-headline {
+  font-size: clamp(24px, 4.4vw, 44px);
+}
+.mode-panel-focus:has(.mp-extra) .mp-figure-value {
+  font-size: clamp(72px, min(17vw, 26vh), 200px);
 }
 .focus-temp {
   text-align: center;

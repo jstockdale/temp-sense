@@ -28,10 +28,34 @@ export interface CycleJson {
   ended_at_ms: number | null;
 }
 
-export type ModeState = 'idle' | 'heating' | 'boiling' | 'resting' | 'pouring' | 'steeping' | 'press';
+export type KettleState = 'idle' | 'heating' | 'boiling' | 'resting';
+export type BrewState = 'pouring' | 'steeping' | 'press';
+export type ModeState = KettleState | BrewState;
+
+/** One brew being timed. */
+export interface BrewJson {
+  /** Names this brew in a command. */
+  id: number;
+  state: BrewState;
+  since_ms: number;
+  cycle: CycleJson;
+}
+
+/** The kettle by itself: it can be back on the heat while a brew is being timed. */
+export interface KettleJson {
+  state: KettleState;
+  since_ms: number;
+  heating_at_ms: number | null;
+  heating_estimated: boolean;
+  boil_at_ms: number | null;
+  burner_off_at_ms: number | null;
+  /** True when it was lit while a brew was being timed: lifting it starts no brew timer. */
+  for_water: boolean;
+}
 
 export interface ModeJson {
   id: string;
+  /** What to show first: the brew to be pressed soonest, or with no brew the kettle. */
   state: ModeState;
   since_ms: number;
   boil_eta_ms: number | null;
@@ -55,7 +79,16 @@ export interface ModeJson {
   plateau_c: number | null;
   cycle: CycleJson;
   last_cycle: CycleJson | null;
+  /** The kettle, whatever else is going on. The estimates above are about it. */
+  kettle: KettleJson;
+  /** The brews being timed, the one to be pressed soonest first. */
+  brews: BrewJson[];
+  /** The last pour taken as hot water, while it can still be made a brew. */
+  water_pour: { id: number; at_ms: number } | null;
 }
+
+/** What a button was pressed on, where the page shows more than one thing. */
+export type CommandTarget = { brew: number } | { target: 'kettle' };
 
 export interface ModeInfoJson {
   id: string;
@@ -168,8 +201,12 @@ export function saveSettings(sensorId: string, patch: SettingsPatch): Promise<Se
   return sendJson('PUT', `/api/sensors/${encodeURIComponent(sensorId)}/settings`, patch);
 }
 
-export function sendCommand(sensorId: string, action: 'pour' | 'pressed' | 'done' | 'reset'): Promise<SensorJson> {
-  return sendJson('POST', `/api/sensors/${encodeURIComponent(sensorId)}/command`, { action });
+export function sendCommand(
+  sensorId: string,
+  action: 'pour' | 'pressed' | 'done' | 'reset' | 'brew_pour',
+  target?: CommandTarget,
+): Promise<SensorJson> {
+  return sendJson('POST', `/api/sensors/${encodeURIComponent(sensorId)}/command`, { action, ...target });
 }
 
 export interface DevicePatch {

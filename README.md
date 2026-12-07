@@ -428,7 +428,7 @@ it works out:
 | Coming to the boil | the reading is within 1 degC of where this kettle boiled last time, or its climb has slowed to half; shown in place of the countdown |
 | Boiling | the reading reaches the level this kettle boiled at last time; failing that, the climb slows near that level, or stops and the reading sits flat |
 | Burner off | a drop of a degree or two within one reading |
-| Pouring | a jump of several degrees within one reading as the kettle is lifted |
+| Pouring | a jump of several degrees as the kettle is lifted, on two readings running (a single stray reading is something passing in front of the sensor) |
 | Brewing | the pour is over: half the time the kettle is usually away from the stove, between 5 and 20 s after it was lifted |
 | Press | the start of the brew plus the brew time (3 min 30 s unless changed under Edit) |
 
@@ -483,6 +483,30 @@ alarm. It was recorded once, so treat it as a help and not as a safeguard.
 with how long each part took; the Brew column is pour to press where
 "Pressed" was tapped, and otherwise the timer's length, marked "(timer)".
 
+**The kettle back on while the coffee brews.** The kettle and the brew are
+followed separately, so putting the kettle back on does not disturb a brew
+timer. The brew stays the large display, through "Press now" and until
+"Pressed" or "Dismiss" is tapped, and the kettle gets a line under it:
+heating with its time to the boil, boiling, off the heat. The boil rings as
+usual; if "Press now" is ringing at the same time, that keeps the sound.
+
+A kettle lit while a brew is still on the page is taken to be for more hot
+water: lifting it is recorded as a pour and starts no timer. If it was a
+second pot of coffee, tap "That was a brew: time it" on the line that
+appears. The timer then counts from when the kettle was lifted, not from the
+tap, so it is right even if tapped late (it can be tapped for ten minutes).
+The two brews are then listed together, the one to be pressed soonest large
+and the other on a line under it, each with its own buttons. A kettle lit
+after the brew has been put away is an ordinary round again and starts its
+own timer. In the list of past cycles a kettle boiled for hot water has a
+line of its own, marked "hot water".
+
+A kettle relit while still warm (reading 6 °C or more above the sensor's own
+temperature when the burner is lit) boils sooner than it usually does, so
+that boil teaches nothing about the usual time and is not called quicker
+than usual; and a pour of hot water teaches nothing about how long a pour
+takes. This came from one recorded morning, with one kettle relit.
+
 If the sensor only comes on after the burner was lit, the first reading
 already stands well above the sensor's own temperature (a kettle left alone
 reads within a few tenths of a degree of it). The mode then works the lit
@@ -491,7 +515,8 @@ shows it as "about". On the two runs seen from the start, with their first
 one to three minutes cut off, that came out between 39 s early and 43 s late.
 
 Every automatic step has a manual way round it: "Start brew timer" starts or
-restarts the brew from now, "Not heating" and "Cancel" clear a wrong guess.
+restarts the brew from now, "Not heating" and "Cancel" clear a wrong guess
+(only the thing they stand beside: the kettle, or one brew).
 
 What to know about how far to trust it:
 
@@ -564,12 +589,12 @@ What to know about how far to trust it:
 | | |
 |---|---|
 | `GET /api/current` | the newest reading, flat: `object_c`, `ambient_c`, `online`, `age_s`, `time`, `rssi`, plus `name`, `location`, `watching`, `mode`, `mode_state` and `seconds_to_press` |
-| `GET /api/sensors` | every sensor the hub knows, with its newest reading, link state, settings and its mode's full state |
+| `GET /api/sensors` | every sensor the hub knows, with its newest reading, link state, settings and its mode's full state. In Coffee mode `mode.state` is the brew to be pressed soonest, or with no brew the kettle; `mode.kettle` is the kettle by itself, `mode.brews` every brew being timed, and `mode.water_pour` a pour of hot water that can still be made a brew |
 | `GET /api/sensors/<id>/events?range=24h` | what a sensor's mode has seen (`heating`, `boil`, `burner_off`, `pour`, `press_due`, `cycle`, ...) and what people pressed (`manual: true`) |
 | `GET /api/modes` | the modes a sensor can be put in |
 | `PUT /api/sensors/<id>/settings` | set any of `name`, `location`, `watching`, `mode` (`"coffee"` or `null`), `steep_seconds`. JSON body. |
 | `PUT /api/sensors/<id>/device` | settings kept on the sensor itself: `period_ms`, `power_save`, `device_name`. Answers 409 unless the hub can reach the sensor (`settable` in `/api/sensors` says how: `"usb"` or `null`). JSON body. |
-| `POST /api/sensors/<id>/command` | `{"action": "pour"}` starts the brew timer now, `"pressed"` closes the cycle and records the press time, `"done"` closes it without one, `"reset"` clears it. JSON body. |
+| `POST /api/sensors/<id>/command` | `{"action": "pour"}` starts the brew timer now, `"pressed"` closes the cycle and records the press time, `"done"` closes it without one, `"reset"` clears it, `"brew_pour"` makes the last pour of hot water a brew. With more than one thing going on, add `"brew": <id>` (from `mode.brews[].id`) to name a brew, or `"target": "kettle"`; left out, it is the brew to be pressed soonest, and for `"reset"` everything. JSON body. |
 | `GET /api/history?range=24h` | averaged history as columns: `time_ms`, `count`, `object_c.{mean,min,max}`, `ambient_c.{mean,min,max}`. `range` takes `s`, `m`, `h`, `d`; or give `from` and `to` (ISO 8601 or epoch milliseconds). `points` sets how many buckets at most (default 600). |
 | `GET /api/export.csv?range=24h` | individual readings as CSV |
 | `GET /api/stream` | server-sent events: `reading` for each new reading, `sensor` when a sensor's state changes |

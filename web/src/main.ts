@@ -8,7 +8,7 @@
 // "#/s/<id>/focus" its full-screen view.
 
 import {
-  fetchEvents, fetchHistory, fetchModes, fetchSensors, saveDeviceSettings, saveSettings, sendCommand, whenParams, type When,
+  fetchEvents, fetchHistory, fetchModes, fetchSensors, saveDeviceSettings, saveSettings, sendCommand, whenParams, type CommandTarget, type When,
   type DevicePatch, type EventJson, type HistoryJson, type ReadingJson, type SensorJson,
 } from './api.js';
 import { formatTime, gapThreshold, HistoryChart, toChartData, type Marker } from './chart.js';
@@ -78,8 +78,10 @@ const state = {
   events: [] as EventJson[],
   cycles: [] as EventJson[],
   connected: false,
-  /** The last mode state seen for each sensor, to notice "press now" arriving. */
+  /** What each sensor's mode was last seen doing, to notice a step being taken. */
   lastState: new Map<string, string>(),
+  /** The brews last seen for each sensor and what each had got to, to notice "press now" arriving. */
+  lastBrews: new Map<string, Map<number, string>>(),
   /** When this page first saw each sensor's kettle boiling (the boil sound counts from here). */
   boilSeen: new Map<string, number>(),
 };
@@ -113,7 +115,7 @@ function shownSensor(): SensorJson | null {
 
 const panelHost: PanelHost = {
   soundState,
-  act(sensorId: string, action: Action): void {
+  act(sensorId: string, action: Action, target?: CommandTarget): void {
     if (action === 'sound') {
       // With every sound set to None the switch would change nothing that
       // can be heard: go to where the sounds are chosen instead.
@@ -121,7 +123,7 @@ const panelHost: PanelHost = {
       else void setSound(!soundWanted()).then(render);
       return;
     }
-    sendCommand(sensorId, action)
+    sendCommand(sensorId, action, target)
       .then(noteSensor)
       .then(render)
       .catch((error: unknown) => window.alert(`That did not go through: ${(error as Error).message}`));
@@ -176,15 +178,29 @@ function noteSensor(sensor: SensorJson): void {
   if (sensor.age_s !== null) state.readingAt.set(sensor.id, performance.now() - sensor.age_s * 1000);
 
   // A step that is worth hearing has just happened (sound.ts lists the sounds).
-  const now = sensor.mode?.state ?? '';
+  // Each brew is followed by itself: there can be two, and the kettle may be
+  // back on the heat beside them.
+  const mode = sensor.mode;
+  const brews = new Map((mode?.brews ?? []).map((brew) => [brew.id, brew.state as string]));
+  const brewsBefore = state.lastBrews.get(sensor.id);
+  state.lastBrews.set(sensor.id, brews);
+  if (brewsBefore !== undefined) {
+    let due = false;
+    let begun = false;
+    for (const [id, stage] of brews) {
+      const was = brewsBefore.get(id);
+      if (stage === 'press' && was !== 'press') due = true;
+      else if (stage === 'steeping' && was === 'pouring') begun = true;
+    }
+    // Time to press: the fanfare once, then the repeating chime takes over (updateRinging).
+    if (due) fanfare();
+    else if (begun) brewChime();
+  }
+  const now = mode
+    ? `${mode.kettle.state}|${[...brews].map(([id, stage]) => `${id}:${stage}`).join(',')}|${mode.water_pour?.id ?? ''}`
+    : '';
   const before = state.lastState.get(sensor.id);
   state.lastState.set(sensor.id, now);
-  if (now === 'press' && before !== undefined && before !== 'press') {
-    // Time to press: the fanfare once, then the repeating chime takes over (updateRinging).
-    fanfare();
-  } else if (now === 'steeping' && before === 'pouring') {
-    brewChime();
-  }
   // A step in the cycle just happened: fetch its marker for the chart.
   if (before !== undefined && before !== now && sensor.id === shownSensor()?.id) void loadHistory();
   updateRinging();
@@ -509,8 +525,11 @@ function renderCycles(sensor: SensorJson): void {
       span(d.heating_at, d.boil_at),
       span(d.boil_at, d.burner_off_at),
       span(d.burner_off_at, d.pour_at),
-      span(brewed, pressed) + (typeof d.pressed_at === 'number' ? '' : typeof d.press_at === 'number' ? ' (timer)' : ''),
-      span(d.heating_at, pressed),
+      // A boil poured as hot water has no brew.
+      d.how === 'water'
+        ? 'hot water'
+        : span(brewed, pressed) + (typeof d.pressed_at === 'number' ? '' : typeof d.press_at === 'number' ? ' (timer)' : ''),
+      d.how === 'water' ? '–' : span(d.heating_at, pressed),
     ];
     const row = document.createElement('tr');
     cells.forEach((text, column) => row.append(make('td', column > 0 ? 'num' : '', text)));
@@ -519,7 +538,8 @@ function renderCycles(sensor: SensorJson): void {
   $('cycles-note').textContent =
     state.cycles.length === 0
       ? 'None in the last 30 days. A cycle is listed once its brew timer has finished.'
-      : 'The last 30 days, newest first. A dash means that step was not seen. Brew is pour to press where "Pressed" was tapped, otherwise the timer\'s length.';
+      : 'The last 30 days, newest first. A dash means that step was not seen. Brew is pour to press where "Pressed" was tapped, otherwise the timer\'s length. ' +
+        'A kettle boiled again for more hot water has a line of its own, with no brew.';
 }
 
 /** Loads what the chart should show. `light` leaves the list of past cycles alone: for the many loads of a drag. */
@@ -614,11 +634,13 @@ function render(): void {
   else if (view === 'sensor') renderSensor(sensor);
   else if (sensor) renderFocus(sensor);
 
-  const mode = sensor?.mode;
-  if (sensor && mode?.state === 'press') {
+  // The tab's title follows the brews: one to press now, or else the one due soonest.
+  const brews = sensor?.mode?.brews ?? [];
+  const next = brews[0]?.cycle.press_at_ms ?? null;
+  if (sensor && brews.some((brew) => brew.state === 'press')) {
     document.title = `PRESS NOW · ${sensor.name}`;
-  } else if (sensor && (mode?.state === 'steeping' || mode?.state === 'pouring') && mode.cycle.press_at_ms !== null) {
-    document.title = `${formatClock((mode.cycle.press_at_ms - hubNow()) / 1000)} to press · ${sensor.name}`;
+  } else if (sensor && next !== null) {
+    document.title = `${formatClock((next - hubNow()) / 1000)} to press · ${sensor.name}`;
   } else if (sensor?.latest) {
     document.title = `${formatTemperature(sensor.latest.object_c, state.unit)} · ${sensor.name}`;
   } else {
@@ -648,12 +670,15 @@ function updateRinging(): void {
   let dry = false;
   for (const sensor of state.sensors.values()) {
     const mode = sensor.mode;
-    if (mode?.state === 'heating' && mode.too_fast) dry = true;
-    if (mode?.state === 'press' && mode.cycle.press_at_ms !== null) waited = Math.max(waited, hubNow() - mode.cycle.press_at_ms);
+    if (mode?.kettle.state === 'heating' && mode.too_fast) dry = true;
+    for (const brew of mode?.brews ?? []) {
+      if (brew.state === 'press' && brew.cycle.press_at_ms !== null) waited = Math.max(waited, hubNow() - brew.cycle.press_at_ms);
+    }
     // The boil sound counts from when this page saw the boil, not from when
     // the boil began: the hub puts that some way back once it is sure, and
     // the first, gentler minute of ringing should not be half over already.
-    if (mode?.state === 'boiling') {
+    // (The kettle's own state: it can come to the boil while a brew is being timed.)
+    if (mode?.kettle.state === 'boiling') {
       if (!state.boilSeen.has(sensor.id)) state.boilSeen.set(sensor.id, Date.now());
       boiling = Math.max(boiling, Date.now() - state.boilSeen.get(sensor.id)!);
     } else {
