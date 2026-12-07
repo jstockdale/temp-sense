@@ -9,28 +9,32 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "npm run build:hub && npm run build:web",
+    "build": "npm run build:hub && npm run build:mcp && npm run build:web",
     "build:hub": "tsc -p hub/tsconfig.json",
+    "build:mcp": "tsc -p mcp/tsconfig.json",
     "build:web": "vite build",
     "start": "node dist/hub/main.js",
     "dev": "tsx watch hub/src/main.ts",
     "dev:web": "vite",
     "sim": "TEMP_SENSE_SIM=1 TEMP_SENSE_PORT=8081 TEMP_SENSE_BLE=off TEMP_SENSE_SERIAL=off tsx hub/src/main.ts",
     "sim:kettle": "TEMP_SENSE_SIM=kettle TEMP_SENSE_PORT=8082 TEMP_SENSE_BLE=off TEMP_SENSE_SERIAL=off tsx hub/src/main.ts",
-    "typecheck": "tsc -p hub/tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit && tsc -p test/tsconfig.json --noEmit",
+    "typecheck": "tsc -p hub/tsconfig.json --noEmit && tsc -p mcp/tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit && tsc -p test/tsconfig.json --noEmit",
     "test": "vitest run",
     "test:firmware": "firmware/test/run.sh"
   },
   "dependencies": {
     "@fastify/static": "^11.0.0",
+    "@modelcontextprotocol/server": "^2.4.0",
     "better-sqlite3": "^13.2.0",
     "dbus-next": "^0.10.2",
     "fastify": "^5.12.8",
     "mqtt": "^5.17.0",
     "serialport": "^13.0.0",
-    "uplot": "^1.6.32"
+    "uplot": "^1.6.32",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "^2.4.0",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^22.20.7",
     "aedes": "^1.2.0",

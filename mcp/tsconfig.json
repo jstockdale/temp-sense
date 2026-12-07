@@ -1,0 +1,5 @@
+{
+  "extends": "../hub/tsconfig.json",
+  "compilerOptions": { "rootDir": "src", "outDir": "../dist/mcp" },
+  "include": ["src"]
+}

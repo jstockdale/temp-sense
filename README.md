@@ -140,7 +140,7 @@ details, and the MQTT route for when the hub should do the listening.
 - [Firmware](#firmware) · [Settings that do not need a reflash](#settings-that-do-not-need-a-reflash) · [Power saving](#power-saving) · [Building the firmware: tools](#building-the-firmware-tools)
 - [Hub](#hub) · [Running as a service](#running-as-a-service)
 - [Locations and modes](#locations-and-modes) · [Coffee mode](#coffee-mode)
-- [Using the readings](#using-the-readings): [HTTP](#http), [Home Assistant](#home-assistant), [MQTT topics](#mqtt-topics), [Bluetooth, for your own receivers](#bluetooth-for-your-own-receivers)
+- [Using the readings](#using-the-readings): [HTTP](#http), [Home Assistant](#home-assistant), [MQTT topics](#mqtt-topics), [An assistant that can see the stove (MCP)](#an-assistant-that-can-see-the-stove-mcp), [Bluetooth, for your own receivers](#bluetooth-for-your-own-receivers)
 - [Bluetooth on Linux](#bluetooth-on-linux) · [How much gets through, and why](#how-much-gets-through-and-why)
 - [Tests](#tests) · [Sources](#sources) · [Licence](#licence)
 
@@ -676,6 +676,59 @@ With the default prefix and a sensor whose address is `DF:97:10:AE:5E:42`:
 | `temp-sense/df9710ae5e42/availability` | `online` / `offline`, retained |
 | `temp-sense/hub/status` | `online` / `offline`, retained, set to `offline` by the broker if the hub dies |
 
+### An assistant that can see the stove (MCP)
+
+`dist/mcp/main.js` is a [Model Context Protocol](https://modelcontextprotocol.io)
+server: a small program that an assistant such as Claude starts and puts
+questions to. With it the assistant can answer "is the stove on?", "how long
+until I press the coffee?" or "when did the kettle boil this morning?" from
+the hub, without you reading the page out to it.
+
+It only reads. It asks the hub through the HTTP API above (`GET` on
+`/api/sensors`, a sensor's events and `/api/history`), opens no port of its
+own, and has no tool that starts or stops a timer or changes a setting.
+
+| Tool | Answers |
+|---|---|
+| `stove_status` | whether the burner under the kettle is lit; the kettle heating, boiling or off the heat, and since when; when the boil is expected; the temperatures; whether the sensor is being heard |
+| `coffee_status` | each brew being timed, with the seconds left until it is to be pressed; a pour of hot water that started no timer; the times of the last cycle |
+| `recent_events` | what the mode saw and what was tapped on the page, over `range` (default `24h`) or between `from` and `to` |
+| `history` | averaged temperatures over a stretch (default `1h`), as rows |
+
+Each answer is JSON that starts with `summary`, a sentence or two saying the
+same in words. Times are in the local time of the machine it runs on, with
+the offset from UTC. Where the hub knows more than one sensor, each tool takes
+`sensor`, an id or a name.
+
+To set it up, build the project (`npm run build`, or `scripts/deploy.sh`,
+which puts it beside the hub) and tell the assistant's program how to start
+it. For Claude Code that is a `.mcp.json` in the folder you work in:
+
+```json
+{
+  "mcpServers": {
+    "temp-sense": {
+      "command": "node",
+      "args": ["/home/you/.local/share/temp-sense/app/dist/mcp/main.js"]
+    }
+  }
+}
+```
+
+It reads the hub at `http://127.0.0.1:8080`. For a hub somewhere else, set
+`TEMP_SENSE_URL` (in the same file: `"env": { "TEMP_SENSE_URL": "http://hub:8080" }`).
+
+What to know about how far to trust it:
+
+- It knows what the page knows and no more. Whether the burner is lit is
+  worked out from the temperature of one kettle; it says nothing about the
+  other burners, and nothing while the kettle is lifted off the stove.
+- While the sensor is not being heard, the answer is how things stood when it
+  last was, and says so first.
+- An assistant only looks when it is asked. It is not woken by the kettle, so
+  this does not replace the sounds on the page, and it is a help, not a
+  safeguard.
+
 ### Bluetooth, for your own receivers
 
 The sensor takes a reading every 2 s and broadcasts the newest one every
@@ -859,7 +912,8 @@ npm run test:firmware
 `npm test` covers the BTHome decoder, USB line parsing, de-duplication,
 history bucketing and retention, the HTTP API including the event stream, the
 MQTT bridge against a real in-process broker, the recovery of missed readings
-from later broadcasts, and Coffee mode. Coffee mode is tested against real
+from later broadcasts, Coffee mode, and the MCP server (asked through an MCP
+client, against a hub fed a recorded morning). Coffee mode is tested against real
 recordings in `test/fixtures`: three kettle runs, where it must find each step
 close to when the person at the stove called it (the third after the sensor
 had been moved and switched on late); half an hour of the sensor being

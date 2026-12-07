@@ -1,5 +1,5 @@
 {
   "extends": "../hub/tsconfig.json",
   "compilerOptions": { "rootDir": "..", "noEmit": true, "types": ["node"] },
-  "include": [".", "../hub/src"]
+  "include": [".", "../hub/src", "../mcp/src"]
 }
