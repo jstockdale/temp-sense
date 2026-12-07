@@ -129,6 +129,8 @@ export class HistoryChart {
   onZoomChange: ((state: ZoomState) => void) | null = null;
   private readonly dots: HTMLElement[];
   private readonly observer: ResizeObserver;
+  /** True from the browser saying the chart's drawing surface is gone until the chart has been built again. */
+  private surfaceLost = false;
 
   constructor(
     private readonly host: HTMLElement,
@@ -149,6 +151,13 @@ export class HistoryChart {
     // The colours are read from CSS when the plot is built, so rebuild when
     // the system switches between light and dark.
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => this.rebuild());
+    // Back in front after a spell in a background tab: if the drawing surface
+    // went while nobody was looking and has not come back, start afresh now.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible' || !this.plot) return;
+      const context = this.plot.ctx as CanvasRenderingContext2D & { isContextLost?: () => boolean };
+      if (this.surfaceLost || context.isContextLost?.() === true) this.recover();
+    });
 
     // The same read-out from the keyboard: focus the chart, then arrow keys.
     host.tabIndex = 0;
@@ -347,6 +356,26 @@ export class HistoryChart {
       },
     };
     this.plot = new uPlot(options, this.data.columns, this.host);
+    this.surfaceLost = false;
+    // When the browser's graphics process is reset, a canvas loses its
+    // picture and, once the browser has given it a new surface, every
+    // setting it had (colours, line widths, fonts). The chart library
+    // remembers which of those it has set and does not set them again, so
+    // from then on it would draw in the canvas's defaults, thin black lines
+    // on this page's dark background, until the page was reloaded. A new
+    // plot on a new canvas is what a reload gives; do that here instead.
+    const canvas = this.plot.ctx.canvas;
+    canvas.addEventListener('contextlost', () => {
+      this.surfaceLost = true;
+    });
+    canvas.addEventListener('contextrestored', () => this.recover());
+  }
+
+  /** Builds the chart again on a new canvas, after the old one's drawing surface was lost. */
+  private recover(): void {
+    this.rebuild();
+    // The plot starts at the stretch that is loaded; a rebuild has no reason to change what is shown.
+    this.onZoomChange?.(this.zoomState);
   }
 
   /**
